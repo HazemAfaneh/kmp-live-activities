@@ -5,8 +5,11 @@ import io.github.hazemafaneh.liveactivities.LiveActivityContentState
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SealedClassSerializer
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
+import kotlinx.serialization.serializerOrNull
 import kotlin.reflect.KClass
 
 /**
@@ -34,6 +37,29 @@ internal object ActivityCodec {
 
     fun decodeState(className: String, payload: String): LiveActivityContentState =
         decode(className, payload) as LiveActivityContentState
+
+    /**
+     * Decodes the state that follows [current]. Usually that has the same class, but if they
+     * belong to a sealed type the payload's `type` field may name another subclass.
+     */
+    fun decodeNextState(current: LiveActivityContentState, payload: String): LiveActivityContentState {
+        val serializer = current::class.serializer()
+        val typeIsOwnField = PayloadCodec.TYPE_FIELD in serializer.descriptor.elementNames
+        val sealed = if (typeIsOwnField || PayloadCodec.typeOf(payload) == null) {
+            null
+        } else {
+            supertypesOf(current::class.java).firstNotNullOfOrNull {
+                it.kotlin.serializerOrNull() as? SealedClassSerializer<*>
+            }
+        }
+        return json.decodeFromString(sealed ?: serializer, payload) as LiveActivityContentState
+    }
+
+    private fun supertypesOf(type: Class<*>): Sequence<Class<*>> = sequence {
+        val parents = listOfNotNull(type.superclass) + type.interfaces
+        yieldAll(parents)
+        parents.forEach { yieldAll(supertypesOf(it)) }
+    }
 
     fun <T : Any> decode(type: KClass<T>, payload: String): T =
         json.decodeFromString(type.serializer(), payload)

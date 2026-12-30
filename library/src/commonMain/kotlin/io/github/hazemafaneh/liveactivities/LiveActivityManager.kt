@@ -33,7 +33,7 @@ public expect object LiveActivityManager : LiveActivityController {
         key: String,
         attributes: A,
         state: S,
-        config: LiveActivityConfig,
+        config: LiveActivityConfig?,
     ): Result<LiveActivity<A, S>>
 
     override suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> find(

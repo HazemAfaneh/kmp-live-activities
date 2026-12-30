@@ -38,16 +38,21 @@ public struct KMPLiveActivityAttributes: ActivityAttributes {
     /// The app-chosen key passed to `startOrUpdate`, if any.
     public var key: String?
 
+    /// Seconds without an update until the activity goes stale. `nil` or `0` for never.
+    public var staleAfterSeconds: Double?
+
     public init(
         attributesTypeName: String,
         payload: String,
         activityId: String? = nil,
-        key: String? = nil
+        key: String? = nil,
+        staleAfterSeconds: Double? = nil
     ) {
         self.attributesTypeName = attributesTypeName
         self.payload = payload
         self.activityId = activityId
         self.key = key
+        self.staleAfterSeconds = staleAfterSeconds
     }
 
     /// Decodes `payload` into a consumer-defined `Decodable` attributes type.

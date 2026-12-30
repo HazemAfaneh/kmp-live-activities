@@ -61,10 +61,10 @@ public class FakeLiveActivityController : LiveActivityController {
         key: String,
         attributes: A,
         state: S,
-        config: LiveActivityConfig,
+        config: LiveActivityConfig?,
     ): Result<LiveActivity<A, S>> {
         val entry = running(key) ?: return startWithKey(key, attributes, state)
-        if (!entry.hasTypes(attributes::class, state::class)) {
+        if (entry.handle.attributes::class != attributes::class) {
             return Result.failure(keyTypeMismatch(key))
         }
         return update(entry.handle.id, state).map { entry.handle as LiveActivity<A, S> }
@@ -76,7 +76,8 @@ public class FakeLiveActivityController : LiveActivityController {
         attributesType: KClass<A>,
         stateType: KClass<S>,
     ): LiveActivity<A, S>? = running(key)
-        ?.takeIf { it.hasTypes(attributesType, stateType) }
+        ?.takeIf { attributesType.isInstance(it.handle.attributes) }
+        ?.takeIf { stateType.isInstance(it.state.value) }
         ?.let { it.handle as LiveActivity<A, S> }
 
     override suspend fun <S : LiveActivityContentState> update(
@@ -164,9 +165,6 @@ public class FakeLiveActivityController : LiveActivityController {
 
     private fun running(key: String): Entry? =
         entries.values.firstOrNull { it.handle.key == key && it.isRunning }
-
-    private fun Entry.hasTypes(attributes: KClass<*>, state: KClass<*>): Boolean =
-        handle.attributes::class == attributes && this.state.value::class == state
 
     private fun notFound(id: String): Result<Unit> =
         Result.failure(LiveActivityException.ActivityNotFound(id))

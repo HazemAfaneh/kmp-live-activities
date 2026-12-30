@@ -338,7 +338,24 @@ with several for the same order. `startOrUpdate` takes a `key` you choose, such 
   app was closed or killed.
 - Otherwise, including when the earlier one has ended: a new one starts.
 
-A running activity keeps the attributes it was started with.
+A running activity keeps the attributes it was started with. It also keeps its configuration unless
+you pass a new `config`.
+
+The content state can be a sealed type, so each step of a task can have its own class. Pass the sealed
+type to `find`, and on Android to `registerRenderer`:
+
+```kotlin
+@Serializable
+sealed interface TripState : LiveActivityContentState {
+    @Serializable data class Waiting(val place: String) : TripState
+    @Serializable data class Driving(val minutes: Int) : TripState
+}
+```
+
+The state's JSON gets a `type` field with the class's serial name, such as
+`com.example.TripState.Driving`, unless your state already has a field called `type`. Read it in your
+widget to tell the states apart, and include it in pushes that switch to another one. On iOS, call
+`find` with the sealed type once after launch so those pushes also update `activity.state`.
 
 To read what an activity is showing without changing it, for example when the app opens, use `find`:
 
@@ -622,6 +639,9 @@ LiveActivityPushHandler.handleStartOrUpdate<OrderAttributes, OrderState>(
     stateJson      = message.data["state"] ?: return,
 )
 ```
+
+A running activity keeps its icon, channel and other settings. Pass `config` if an activity started
+by the push needs its own.
 
 **iOS 17.2+:** collect `LiveActivityManager.pushToStartToken` and send it to your server. One token
 covers all your activity types. The server then sends:

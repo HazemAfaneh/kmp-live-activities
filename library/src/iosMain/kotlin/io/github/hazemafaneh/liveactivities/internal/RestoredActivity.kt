@@ -17,4 +17,5 @@ internal data class RestoredActivity(
     val contentStateJson: String,
     val status: String,
     val pushToken: String? = null,
+    val staleAfterSeconds: Double? = null,
 )

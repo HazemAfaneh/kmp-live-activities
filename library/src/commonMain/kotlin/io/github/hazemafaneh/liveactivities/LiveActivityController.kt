@@ -61,21 +61,24 @@ public interface LiveActivityController {
      *   key for each activity you want on screen at the same time.
      * @param attributes used only when starting. A running activity keeps its original attributes.
      * @param state the content state to display.
-     * @param config applied in both cases, except [LiveActivityConfig.pushType], which is fixed
-     *   when the activity starts.
+     * @param config replaces a running activity's configuration, except
+     *   [LiveActivityConfig.pushType], which is fixed when the activity starts. `null` keeps the
+     *   one it has, or uses the defaults when starting.
      * @return the [LiveActivity] handle on success. Fails if the running activity was started with
-     *   different attribute or state types.
+     *   a different attributes type.
      */
     public suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> startOrUpdate(
         key: String,
         attributes: A,
         state: S,
-        config: LiveActivityConfig = LiveActivityConfig(),
+        config: LiveActivityConfig? = null,
     ): Result<LiveActivity<A, S>>
 
     /**
      * Returns the running activity with this [key] without changing it, or `null` if there is
      * none or it was started with other types.
+     *
+     * [stateType] may be the sealed type that your states share.
      *
      * Use it to read back what an activity from an earlier launch, or one started by a push, is
      * showing. The reified [find] extension is easier to call.

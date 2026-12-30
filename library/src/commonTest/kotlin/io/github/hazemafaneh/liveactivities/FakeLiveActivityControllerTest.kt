@@ -50,4 +50,11 @@ class FakeLiveActivityControllerTest {
         fake.failure = LiveActivityException.BudgetExceeded()
         assertIs<LiveActivityException.BudgetExceeded>(show("x").exceptionOrNull())
     }
+
+    @Test
+    fun sealedStatesCanChangeSubclass() = runTest {
+        fake.startOrUpdate("t", OrderAttributes("1"), TripState.Waiting("gate")).getOrThrow()
+        fake.startOrUpdate("t", OrderAttributes("1"), TripState.Driving(8)).getOrThrow()
+        assertEquals(TripState.Driving(8), fake.find<OrderAttributes, TripState>("t")?.state?.value)
+    }
 }

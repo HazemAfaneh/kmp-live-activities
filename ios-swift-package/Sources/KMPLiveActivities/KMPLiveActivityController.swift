@@ -36,6 +36,7 @@ public final class KMPLiveActivityController {
 
     private var systemObservers: [Task<Void, Never>] = []
     private var activities: [String: Activity<KMPLiveActivityAttributes>] = [:]
+    private var lastChange: [String: Task<Void, Never>] = [:]
     private var observers: [String: [Task<Void, Never>]] = [:]
 
     /// Whether the user currently permits Live Activities.
@@ -60,7 +61,8 @@ public final class KMPLiveActivityController {
             attributesTypeName: attributesTypeName,
             payload: attributesJson,
             activityId: activityId,
-            key: key
+            key: key,
+            staleAfterSeconds: staleAfterSeconds
         )
         let content = ActivityContent(
             state: KMPLiveActivityAttributes.ContentState(payload: contentStateJson),
@@ -85,7 +87,7 @@ public final class KMPLiveActivityController {
             state: KMPLiveActivityAttributes.ContentState(payload: contentStateJson),
             staleDate: staleAfterSeconds > 0 ? Date().addingTimeInterval(staleAfterSeconds) : nil
         )
-        Task { await activity.update(content) }
+        enqueue(activityId: activityId) { await activity.update(content) }
     }
 
     public func end(activityId: String, finalContentStateJson: String?, dismissalSeconds: Double) {
@@ -102,10 +104,22 @@ public final class KMPLiveActivityController {
         } else {
             finalContent = nil
         }
-        Task {
+        enqueue(activityId: activityId) { [self] in
             await activity.end(finalContent, dismissalPolicy: dismissalPolicy)
             // With a delay, the activity stays visible until the system reports it dismissed.
             if dismissalSeconds <= 0 { forget(activityId: activityId) }
+        }
+    }
+
+    /// Runs changes to one activity in the order they were made. Separate tasks could overtake
+    /// each other and leave an older state on screen.
+    private func enqueue(activityId: String, _ work: @escaping () async -> Void) {
+        lock.withLock {
+            let previous = lastChange[activityId]
+            lastChange[activityId] = Task {
+                await previous?.value
+                await work()
+            }
         }
     }
 
@@ -124,7 +138,8 @@ public final class KMPLiveActivityController {
                 attributesJson: activity.attributes.payload,
                 contentStateJson: activity.content.state.payload,
                 status: Self.statusName(of: activity.activityState),
-                pushToken: activity.pushToken.map(Self.hex)
+                pushToken: activity.pushToken.map(Self.hex),
+                staleAfterSeconds: activity.attributes.staleAfterSeconds
             )
         }
         guard let data = try? JSONEncoder().encode(restored) else { return "[]" }
@@ -140,6 +155,7 @@ public final class KMPLiveActivityController {
         let contentStateJson: String
         let status: String
         let pushToken: String?
+        let staleAfterSeconds: Double?
     }
 
     private func activity(withId activityId: String) -> Activity<KMPLiveActivityAttributes>? {
@@ -180,6 +196,7 @@ public final class KMPLiveActivityController {
     private func forget(activityId: String) {
         let tasks: [Task<Void, Never>]? = lock.withLock {
             guard activities.removeValue(forKey: activityId) != nil else { return nil }
+            lastChange[activityId] = nil
             return observers.removeValue(forKey: activityId) ?? []
         }
         guard let tasks else { return }

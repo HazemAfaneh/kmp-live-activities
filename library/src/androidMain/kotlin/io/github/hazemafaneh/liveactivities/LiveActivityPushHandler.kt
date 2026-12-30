@@ -41,6 +41,8 @@ public object LiveActivityPushHandler {
      *
      * @param attributesJson the attributes, JSON-encoded as kotlinx serialization does.
      * @param stateJson the content state, JSON-encoded as kotlinx serialization does.
+     * @param config `null` keeps a running activity's configuration, or starts with the defaults.
+     *   Pass one if your activities need their own icon or channel when a push starts them.
      */
     public suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> handleStartOrUpdate(
         key: String,
@@ -48,7 +50,7 @@ public object LiveActivityPushHandler {
         stateJson: String,
         attributesType: KClass<A>,
         stateType: KClass<S>,
-        config: LiveActivityConfig = LiveActivityConfig(),
+        config: LiveActivityConfig? = null,
     ): Result<LiveActivity<A, S>> {
         val (attributes, state) = runCatching {
             ActivityCodec.decode(attributesType, attributesJson) to
@@ -67,7 +69,7 @@ public object LiveActivityPushHandler {
         key: String,
         attributesJson: String,
         stateJson: String,
-        config: LiveActivityConfig = LiveActivityConfig(),
+        config: LiveActivityConfig? = null,
     ): Result<LiveActivity<A, S>> =
         handleStartOrUpdate(key, attributesJson, stateJson, A::class, S::class, config)
 }

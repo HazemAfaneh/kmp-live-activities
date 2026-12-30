@@ -2,25 +2,38 @@
 
 package io.github.hazemafaneh.liveactivities
 
+import io.github.hazemafaneh.liveactivities.internal.ActivityPublisher
+import io.github.hazemafaneh.liveactivities.internal.ActivitySnapshot
 import io.github.hazemafaneh.liveactivities.internal.PayloadCodec
 import io.github.hazemafaneh.liveactivities.internal.RestoredActivity
+import io.github.hazemafaneh.liveactivities.internal.advanceTo
+import io.github.hazemafaneh.liveactivities.internal.isRunning
 import io.github.hazemafaneh.liveactivities.internal.keyTypeMismatch
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.PolymorphicKind
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.serializer
 import platform.Foundation.NSLock
 import kotlin.concurrent.Volatile
 import kotlin.random.Random
 import kotlin.reflect.KClass
 import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.DurationUnit
 import kotlin.time.ExperimentalTime
 
 /**
@@ -34,24 +47,36 @@ import kotlin.time.ExperimentalTime
  */
 public actual object LiveActivityManager : LiveActivityController {
 
-    /** Guards the maps below: callers and ActivityKit callbacks arrive on different threads. */
+    /**
+     * Guards the maps below: callers and ActivityKit callbacks arrive on different threads.
+     *
+     * Never set a flow while holding it. A collector may run inside the assignment and call back
+     * into this object, and the lock is not reentrant.
+     */
     private val lock: NSLock = NSLock()
     private val startOrUpdateMutex: Mutex = Mutex()
 
     /** Activities from an earlier launch whose Kotlin types are not known yet. */
     private val restored: MutableMap<String, RestoredActivity> = mutableMapOf()
     private val tracked: MutableMap<String, TrackedActivity> = mutableMapOf()
+
+    /** Ids already reported dismissed, so a report read just before that cannot bring one back. */
+    private val dismissed: MutableSet<String> = mutableSetOf()
     private val pendingStarts: MutableMap<String, CompletableDeferred<Result<Unit>>> =
         mutableMapOf()
     @Volatile
     private var bridge: LiveActivityBridge? = null
 
-    private val _activities: MutableStateFlow<List<LiveActivity<*, *>>> =
-        MutableStateFlow(emptyList())
-    actual override val activities: StateFlow<List<LiveActivity<*, *>>> = _activities.asStateFlow()
-
-    private val _activeKeys: MutableStateFlow<Set<String>> = MutableStateFlow(emptySet())
-    actual override val activeKeys: StateFlow<Set<String>> = _activeKeys.asStateFlow()
+    private val publisher = ActivityPublisher {
+        locked {
+            val started = tracked.filterKeys { it !in pendingStarts }.values
+            val keys = started.filter { it.isRunning }.map { it.handle.key } +
+                restored.values.filter { it.isRunning }.map { it.key }
+            ActivitySnapshot(started.map { it.handle }, keys.filterNotNull().toSet())
+        }
+    }
+    actual override val activities: StateFlow<List<LiveActivity<*, *>>> = publisher.activities
+    actual override val activeKeys: StateFlow<Set<String>> = publisher.activeKeys
 
     private val _pushToStartToken: MutableStateFlow<String?> = MutableStateFlow(null)
     actual override val pushToStartToken: StateFlow<String?> = _pushToStartToken.asStateFlow()
@@ -85,10 +110,13 @@ public actual object LiveActivityManager : LiveActivityController {
         key: String,
         attributes: A,
         state: S,
-        config: LiveActivityConfig,
+        config: LiveActivityConfig?,
     ): Result<LiveActivity<A, S>> = startOrUpdateMutex.withLock {
         val activeBridge = bridge ?: return@withLock Result.failure(notRegistered())
         syncWithSystem(activeBridge)
+
+        // Checked first, so a state that cannot be shown never reaches the handle.
+        encodeState(state).onFailure { return@withLock Result.failure(it) }
 
         val entry = locked { tracked.values.firstOrNull { it.handle.key == key && it.isRunning } }
             ?: locked { restored.values.firstOrNull { it.key == key && it.isRunning } }?.let {
@@ -98,16 +126,14 @@ public actual object LiveActivityManager : LiveActivityController {
                 // An app update may have changed the attributes; use the caller's copy then.
                 val original = decode(PayloadCodec.serializerOf(attributes), it.attributesJson)
                     as? LiveActivityAttributes ?: attributes
-                adopt(it, original, state, config)
+                adopt(it, original, state, PayloadCodec.serializerOf(state))
             }
-            ?: return@withLock startInternal(key, attributes, state, config)
+            ?: return@withLock startInternal(key, attributes, state, config ?: LiveActivityConfig())
 
-        if (entry.handle.attributes::class != attributes::class ||
-            entry.state.value::class != state::class
-        ) {
+        if (entry.handle.attributes::class != attributes::class) {
             return@withLock Result.failure(keyTypeMismatch(key))
         }
-        entry.config = config
+        if (config != null) entry.config = config
         update(entry.handle.id, state).map { entry.handle as LiveActivity<A, S> }
     }
 
@@ -125,19 +151,22 @@ public actual object LiveActivityManager : LiveActivityController {
             ?: locked { restored.values.firstOrNull { it.key == key && it.isRunning } }?.let {
                 if (it.attributesTypeName != typeNameOf(attributesType)) return@withLock null
                 val attributes = decode(attributesType.serializer() as KSerializer<Any>, it.attributesJson)
-                val state = decode(stateType.serializer() as KSerializer<Any>, it.contentStateJson)
+                val stateSerializer = stateType.serializer() as KSerializer<Any>
+                val state = decode(stateSerializer, it.contentStateJson)
                 adopt(
                     record = it,
                     attributes = attributes as? LiveActivityAttributes ?: return@withLock null,
                     state = state as? LiveActivityContentState ?: return@withLock null,
-                    config = LiveActivityConfig(),
+                    stateSerializer = stateSerializer,
                 )
             }
             ?: return@withLock null
 
-        entry.takeIf {
-            it.handle.attributes::class == attributesType && it.state.value::class == stateType
-        }?.let { it.handle as LiveActivity<A, S> }
+        if (!attributesType.isInstance(entry.handle.attributes)) return@withLock null
+        if (!stateType.isInstance(entry.state.value)) return@withLock null
+        // Now that the declared type is known, a push can switch between sealed subclasses.
+        entry.stateSerializer = stateType.serializer() as KSerializer<Any>
+        entry.handle as LiveActivity<A, S>
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -186,6 +215,7 @@ public actual object LiveActivityManager : LiveActivityController {
             pendingStarts[id] = pending
             // Tracked before the request, so a push token that arrives early is not dropped.
             tracked[id] = entry
+            entry.sentPayloads += stateJson
         }
         activeBridge.start(
             activityId = id,
@@ -193,17 +223,20 @@ public actual object LiveActivityManager : LiveActivityController {
             attributesTypeName = typeNameOf(attributes::class),
             attributesJson = attributesJson,
             contentStateJson = stateJson,
-            staleAfterSeconds = config.staleAfter?.inWholeSeconds?.toDouble() ?: 0.0,
+            staleAfterSeconds = staleSeconds(config.staleAfter),
             requestPushToken = config.pushType is PushType.Token,
         )
 
-        val outcome = withTimeoutOrNull(START_TIMEOUT_MS) { pending.await() }
-            ?: Result.failure(IllegalStateException("Timed out starting the Live Activity."))
+        // The activity may already be on screen, so finish recording it even if the caller is
+        // cancelled. The answer normally arrives before the bridge call returns.
+        val outcome = withContext(NonCancellable) {
+            withTimeoutOrNull(START_TIMEOUT_MS) { pending.await() }
+        } ?: Result.failure(IllegalStateException("Timed out starting the Live Activity."))
         locked {
             pendingStarts.remove(id)
             if (outcome.isFailure) tracked.remove(id)
         }
-        publishActivities()
+        publisher.publish()
         return outcome.map { handle }
     }
 
@@ -212,20 +245,24 @@ public actual object LiveActivityManager : LiveActivityController {
         newState: S,
     ): Result<Unit> {
         val activeBridge = bridge ?: return Result.failure(notRegistered())
-        val entry = locked { tracked[activityId] }
-        val isRunning = entry?.isRunning ?: locked { restored[activityId] }?.isRunning
-        if (isRunning != true) {
+        val (entry, record) = locked { tracked[activityId] to restored[activityId] }
+        if ((entry?.isRunning ?: record?.isRunning) != true) {
             return Result.failure(LiveActivityException.ActivityNotFound(activityId))
         }
         val stateJson = encodeState(newState).getOrElse { return Result.failure(it) }
         if (entry != null) {
+            locked {
+                entry.recordSent(stateJson)
+                entry.useSerializerOf(newState)
+            }
             entry.state.value = newState
-            entry.status.value = LiveActivityStatus.Active
+            entry.status.advanceTo(LiveActivityStatus.Active)
         }
         activeBridge.update(
             activityId = activityId,
             contentStateJson = stateJson,
-            staleAfterSeconds = entry?.config?.staleAfter?.inWholeSeconds?.toDouble() ?: 0.0,
+            staleAfterSeconds = entry?.let { staleSeconds(it.config.staleAfter) }
+                ?: record?.staleAfterSeconds ?: 0.0,
         )
         return Result.success(Unit)
     }
@@ -250,18 +287,19 @@ public actual object LiveActivityManager : LiveActivityController {
             encodeState(state).getOrElse { return Result.failure(it) }
         }
         val activeBridge = bridge ?: return Result.failure(notRegistered())
-        val isKnown = locked {
-            tracked[activityId]?.let {
-                if (finalState != null) it.state.value = finalState
-                it.status.value = LiveActivityStatus.Ended
-            }
-            restored[activityId]?.let {
-                restored[activityId] = it.copy(status = LiveActivityStatus.Ended.name)
-            }
-            activityId in tracked || activityId in restored
+        val (entry, record) = locked {
+            val record = restored[activityId]
+            if (record != null) restored[activityId] = record.copy(status = LiveActivityStatus.Ended.name)
+            val entry = tracked[activityId]
+            if (stateJson != null) entry?.recordSent(stateJson)
+            entry to record
         }
-        if (!isKnown) return Result.failure(LiveActivityException.ActivityNotFound(activityId))
-        publishActivities()
+        if (entry == null && record == null) {
+            return Result.failure(LiveActivityException.ActivityNotFound(activityId))
+        }
+        if (finalState != null) entry?.state?.value = finalState
+        entry?.status?.advanceTo(LiveActivityStatus.Ended)
+        publisher.publish()
         activeBridge.end(activityId, finalContentStateJson = stateJson, dismissalSeconds(dismissalPolicy))
         return Result.success(Unit)
     }
@@ -287,10 +325,11 @@ public actual object LiveActivityManager : LiveActivityController {
 
     /** Reports a new (or cleared) APNs push token for a running activity. */
     public fun notifyPushToken(activityId: String, token: String?) {
-        locked {
-            tracked[activityId]?.let { it.pushToken.value = token }
+        val entry = locked {
             restored[activityId]?.let { restored[activityId] = it.copy(pushToken = token) }
+            tracked[activityId]
         }
+        entry?.pushToken?.value = token
     }
 
     /** Reports the app's push-to-start token (iOS 17.2+). */
@@ -306,15 +345,20 @@ public actual object LiveActivityManager : LiveActivityController {
     /** Reports a lifecycle change for a running activity (an [LiveActivityStatus] name). */
     public fun notifyStatusChanged(activityId: String, status: String) {
         val parsed = runCatching { LiveActivityStatus.valueOf(status) }.getOrNull() ?: return
-        locked {
-            tracked[activityId]?.let { it.status.value = parsed }
-            restored[activityId]?.let { restored[activityId] = it.copy(status = status) }
+        val entry = locked {
+            // An activity this process has ended stays ended, whatever an older report says.
+            restored[activityId]?.takeIf { it.status != LiveActivityStatus.Ended.name }
+                ?.let { restored[activityId] = it.copy(status = status) }
             if (parsed == LiveActivityStatus.Dismissed) {
-                tracked.remove(activityId)
+                dismissed += activityId
                 restored.remove(activityId)
+                tracked.remove(activityId)
+            } else {
+                tracked[activityId]
             }
         }
-        publishActivities()
+        entry?.status?.advanceTo(parsed)
+        publisher.publish()
     }
 
     /** Reports the activity's current content state, including one delivered by a push. */
@@ -323,9 +367,10 @@ public actual object LiveActivityManager : LiveActivityController {
             restored[activityId]?.let {
                 restored[activityId] = it.copy(contentStateJson = contentStateJson)
             }
-            tracked[activityId]
+            // ActivityKit also reports our own updates, late. Those are already in `state`.
+            tracked[activityId]?.takeUnless { it.isEcho(contentStateJson) }
         } ?: return
-        decode(entry.stateSerializer, contentStateJson)
+        decode(entry.serializerFor(contentStateJson) ?: return, contentStateJson)
             ?.let { it as? LiveActivityContentState }
             ?.let { entry.state.value = it }
     }
@@ -337,12 +382,16 @@ public actual object LiveActivityManager : LiveActivityController {
 
     // --- Internals -------------------------------------------------------------------------
 
+    /** Seconds until dismissal. ActivityKit removes an ended activity after four hours anyway. */
     private fun dismissalSeconds(policy: DismissalPolicy): Double = when (policy) {
-        DismissalPolicy.Immediate -> 0.0
-        is DismissalPolicy.After -> policy.duration.inWholeSeconds.toDouble()
-        is DismissalPolicy.At ->
-            (policy.instant - Clock.System.now()).inWholeSeconds.toDouble().coerceAtLeast(0.0)
-    }
+        DismissalPolicy.Immediate -> Duration.ZERO
+        is DismissalPolicy.After -> policy.duration
+        is DismissalPolicy.At -> policy.instant - Clock.System.now()
+    }.coerceIn(Duration.ZERO, 4.hours).toDouble(DurationUnit.SECONDS)
+
+    /** What the bridge expects: `0.0` when the activity never goes stale. */
+    private fun staleSeconds(staleAfter: Duration?): Double =
+        staleAfter?.takeIf { it.isFinite() }?.toDouble(DurationUnit.SECONDS) ?: 0.0
 
     private fun mapError(kind: String?): Throwable = when (kind) {
         "unauthorized" -> LiveActivityException.NotAuthorized()
@@ -353,7 +402,7 @@ public actual object LiveActivityManager : LiveActivityController {
     }
 
     private fun encodeState(state: LiveActivityContentState): Result<String> {
-        val json = runCatching { PayloadCodec.encode(state) }.getOrElse {
+        val json = runCatching { PayloadCodec.encodeState(state) }.getOrElse {
             return Result.failure(
                 LiveActivityException.SerializationFailed("Failed to serialize content state.", it),
             )
@@ -365,17 +414,6 @@ public actual object LiveActivityManager : LiveActivityController {
         return Result.success(json)
     }
 
-    private fun publishActivities() {
-        locked {
-            val started = tracked.filterKeys { it !in pendingStarts }.values
-            _activities.value = started.map { it.handle }
-            _activeKeys.value = (
-                started.filter { it.isRunning }.map { it.handle.key } +
-                    restored.values.filter { it.isRunning }.map { it.key }
-                ).filterNotNull().toSet()
-        }
-    }
-
     /** Learns about activities the system holds that this process did not start. */
     private fun syncWithSystem(bridge: LiveActivityBridge) {
         val reported = runCatching {
@@ -384,22 +422,30 @@ public actual object LiveActivityManager : LiveActivityController {
         locked {
             val known = restored.toMap()
             restored.clear()
-            reported.filter { it.activityId !in tracked }.forEach {
+            reported.filter { it.activityId !in tracked && it.activityId !in dismissed }.forEach {
                 // A token already delivered must not be lost if this report was read before it.
                 val token = it.pushToken ?: known[it.activityId]?.pushToken
-                restored[it.activityId] = it.copy(pushToken = token)
+                // Ending is asynchronous, so ActivityKit may still call it active.
+                val isEnding = known[it.activityId]?.status == LiveActivityStatus.Ended.name
+                restored[it.activityId] = it.copy(
+                    pushToken = token,
+                    status = if (isEnding) LiveActivityStatus.Ended.name else it.status,
+                )
             }
         }
-        publishActivities()
+        publisher.publish()
     }
 
-    /** Turns a [record] from an earlier launch into a typed, tracked activity. */
+    /**
+     * Turns a [record] from an earlier launch into a typed, tracked activity. Returns `null` if it
+     * was ended or dismissed since the record was read.
+     */
     private fun adopt(
         record: RestoredActivity,
         attributes: LiveActivityAttributes,
         state: LiveActivityContentState,
-        config: LiveActivityConfig,
-    ): TrackedActivity {
+        stateSerializer: KSerializer<Any>,
+    ): TrackedActivity? {
         val stateFlow = MutableStateFlow(state)
         val statusFlow = MutableStateFlow(LiveActivityStatus.valueOf(record.status))
         val pushTokenFlow = MutableStateFlow(record.pushToken)
@@ -416,15 +462,20 @@ public actual object LiveActivityManager : LiveActivityController {
             state = stateFlow,
             status = statusFlow,
             pushToken = pushTokenFlow,
-            config = config,
-            stateSerializer = PayloadCodec.serializerOf(state),
+            config = LiveActivityConfig(
+                staleAfter = record.staleAfterSeconds?.takeIf { it > 0 }?.seconds,
+            ),
+            stateSerializer = stateSerializer,
         )
-        locked {
-            // Take the latest token: one may have arrived since the record was read.
-            restored.remove(record.activityId)?.let { pushTokenFlow.value = it.pushToken }
+        val latest = locked {
+            val current = restored[record.activityId]?.takeIf { it.isRunning } ?: return null
+            restored.remove(record.activityId)
             tracked[record.activityId] = entry
+            current
         }
-        publishActivities()
+        // One may have arrived since the record was read. If another arrives now, keep that.
+        pushTokenFlow.compareAndSet(record.pushToken, latest.pushToken)
+        publisher.publish()
         return entry
     }
 
@@ -452,9 +503,10 @@ public actual object LiveActivityManager : LiveActivityController {
             tracked.clear()
             restored.clear()
             pendingStarts.clear()
+            dismissed.clear()
         }
         bridge = null
-        publishActivities()
+        publisher.publish()
     }
 
     private fun randomId(): String = Random.nextLong().toULong().toString(16)
@@ -470,14 +522,50 @@ public actual object LiveActivityManager : LiveActivityController {
         val status: MutableStateFlow<LiveActivityStatus>,
         val pushToken: MutableStateFlow<String?>,
         @Volatile var config: LiveActivityConfig,
-        val stateSerializer: KSerializer<Any>,
+        @Volatile var stateSerializer: KSerializer<Any>,
     ) {
         val isRunning: Boolean
-            get() = status.value == LiveActivityStatus.Active ||
-                status.value == LiveActivityStatus.Stale
+            get() = status.value.isRunning
+
+        /** States sent to ActivityKit that it has not reported back yet, oldest first. */
+        val sentPayloads: MutableList<String> = mutableListOf()
+
+        fun recordSent(payload: String) {
+            sentPayloads += payload
+            if (sentPayloads.size > MAX_SENT_PAYLOADS) sentPayloads.removeAt(0)
+        }
+
+        /** Whether [payload] is one of ours coming back, rather than one from a push. */
+        fun isEcho(payload: String): Boolean {
+            val index = sentPayloads.indexOf(payload)
+            // ActivityKit may skip states, so everything older has been overtaken too. After a
+            // push, its reports are the truth again.
+            if (index < 0) sentPayloads.clear() else repeat(index + 1) { sentPayloads.removeAt(0) }
+            return index >= 0
+        }
+
+        /** Follows the state to another subclass, unless the sealed type itself is known. */
+        @OptIn(ExperimentalSerializationApi::class)
+        fun useSerializerOf(state: LiveActivityContentState) {
+            if (stateSerializer.descriptor.kind !is PolymorphicKind) {
+                stateSerializer = PayloadCodec.serializerOf(state)
+            }
+        }
+
+        /** The serializer for [payload], or `null` if it names a sealed subclass not known yet. */
+        @OptIn(ExperimentalSerializationApi::class)
+        fun serializerFor(payload: String): KSerializer<Any>? {
+            val descriptor = stateSerializer.descriptor
+            if (descriptor.kind is PolymorphicKind) return stateSerializer
+            val type = PayloadCodec.typeOf(payload)
+            val isSameType = type == null || type == descriptor.serialName ||
+                PayloadCodec.TYPE_FIELD in descriptor.elementNames
+            return if (isSameType) stateSerializer else null
+        }
     }
 }
 
 private const val MAX_PAYLOAD_BYTES: Int = 4096
+private const val MAX_SENT_PAYLOADS: Int = 50
 private const val START_TIMEOUT_MS: Long = 10_000
 private val RESTORED_SERIALIZER = ListSerializer(RestoredActivity.serializer())

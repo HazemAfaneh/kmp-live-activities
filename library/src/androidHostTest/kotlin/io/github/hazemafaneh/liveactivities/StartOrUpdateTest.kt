@@ -21,6 +21,9 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlin.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -160,11 +163,12 @@ class StartOrUpdateTest {
     }
 
     @Test
-    fun differentStateTypeForTheSameKeyFails() = runBlocking {
+    fun differentAttributesTypeForTheSameKeyFails() = runBlocking {
         show("a", "preparing").getOrThrow()
-        val result = LiveActivityManager.startOrUpdate("a", order, OtherState(1))
-        assertIs<IllegalArgumentException>(result.exceptionOrNull())
-        assertEquals(listOf("preparing"), texts())
+        assertIs<IllegalArgumentException>(
+            LiveActivityManager.startOrUpdate("a", OtherAttributes(1), OrderState("x")).exceptionOrNull(),
+        )
+        Unit
     }
 
     @Test
@@ -244,5 +248,92 @@ class StartOrUpdateTest {
     fun thereIsNoTimeoutByDefault() = runBlocking {
         show("a", "preparing").getOrThrow()
         assertEquals(0, timeout())
+    }
+
+    @Test
+    fun cancellingTheCallerStillSavesTheActivity() = runBlocking {
+        LiveActivityManager.find<OrderAttributes, OrderState>("a")
+        val job = launch(Dispatchers.Unconfined) { show("a", "preparing") }
+        assertEquals(1, manager.activeNotifications.size)
+        job.cancel()
+        job.join()
+        relaunch()
+        show("a", "arriving").getOrThrow()
+        assertEquals(listOf("arriving"), texts())
+    }
+
+    @Test
+    fun pushWithoutConfigKeepsTheRunningOne() = runBlocking {
+        val config = LiveActivityConfig(
+            androidChannelId = "orders",
+            androidConfig = LiveActivityAndroidConfig(statusChip = StatusChipConfig.CriticalText("8m")),
+        )
+        show("a", "preparing", config).getOrThrow()
+        LiveActivityPushHandler.handleStartOrUpdate<OrderAttributes, OrderState>(
+            "a", """{"orderId":"1"}""", """{"status":"arriving"}""",
+        ).getOrThrow()
+        val notification = manager.activeNotifications.single().notification
+        assertEquals(listOf("arriving"), texts())
+        assertEquals("orders", notification.channelId)
+        assertEquals("8m", notification.extras.getString("android.shortCriticalText"))
+    }
+
+    @Test
+    fun sealedStatesCanChangeSubclass() = runBlocking {
+        LiveActivityManager.registerRenderer(
+            TripState::class,
+            DefaultProgressRenderer(title = { "Trip" }, text = { "$it" }),
+        )
+        val id = LiveActivityManager.startOrUpdate("t", order, TripState.Waiting("gate")).getOrThrow().id
+        LiveActivityManager.startOrUpdate("t", order, TripState.Driving(8)).getOrThrow()
+        assertEquals(listOf("Driving(minutes=8)"), texts())
+        assertEquals("Trip", manager.activeNotifications.single().notification.extras
+            .getCharSequence(Notification.EXTRA_TITLE).toString())
+        LiveActivityPushHandler.handleStateUpdate(
+            id, """{"type":"io.github.hazemafaneh.liveactivities.TripState.Waiting","place":"home"}""",
+        ).getOrThrow()
+        assertEquals(TripState.Waiting("home"), LiveActivityManager.find<OrderAttributes, TripState>("t")?.state?.value)
+    }
+
+    @Test
+    fun infiniteDurationsNeverExpire() = runBlocking {
+        val config = LiveActivityConfig(
+            staleAfter = Duration.INFINITE,
+            androidConfig = LiveActivityAndroidConfig(timeoutAfter = Duration.INFINITE),
+        )
+        val activity = show("a", "preparing", config).getOrThrow()
+        kotlinx.coroutines.delay(200)
+        assertEquals(LiveActivityStatus.Active, activity.status.value)
+        assertEquals(0, timeout())
+        activity.end(OrderState("delivered"), DismissalPolicy.After(Duration.INFINITE)).getOrThrow()
+        kotlinx.coroutines.delay(200)
+        assertEquals(listOf("delivered"), texts())
+        assertEquals(0, timeout())
+        relaunch()
+        LiveActivityManager.find<OrderAttributes, OrderState>("a")
+        assertEquals(listOf("delivered"), texts())
+    }
+
+    @Test
+    fun cancellingTheCallerStillEndsEverything() = runBlocking {
+        show("a", "one").getOrThrow()
+        show("b", "two").getOrThrow()
+        val job = launch(Dispatchers.Unconfined) { LiveActivityManager.endAll() }
+        job.cancel()
+        job.join()
+        assertEquals(emptyList(), texts())
+    }
+
+    @Test
+    fun overlappingCallsLeaveTheKeysUpToDate() = runBlocking {
+        val running = show("a", "x").getOrThrow()
+        repeat(150) { round ->
+            val ending = show("b", "x").getOrThrow()
+            listOf(
+                launch(Dispatchers.Default) { running.update(OrderState("$round")).getOrThrow() },
+                launch(Dispatchers.Default) { ending.end().getOrThrow() },
+            ).forEach { it.join() }
+            assertEquals(setOf("a"), LiveActivityManager.activeKeys.value)
+        }
     }
 }
