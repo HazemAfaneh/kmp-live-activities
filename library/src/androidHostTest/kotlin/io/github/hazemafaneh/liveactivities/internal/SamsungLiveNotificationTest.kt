@@ -2,6 +2,7 @@ package io.github.hazemafaneh.liveactivities.internal
 
 import android.app.Notification
 import android.content.Context
+import io.github.hazemafaneh.liveactivities.LiveActivityAndroidConfig
 import io.github.hazemafaneh.liveactivities.LiveActivityConfig
 import io.github.hazemafaneh.liveactivities.LiveActivityNotificationContent
 import io.github.hazemafaneh.liveactivities.ProgressStyleData
@@ -19,9 +20,18 @@ import kotlin.test.assertTrue
 class SamsungLiveNotificationTest {
 
     @Test
-    fun samsungNotificationOptsIntoLiveUpdates() {
+    fun samsungGetsNoGeminiFlagByDefault() {
         ShadowBuild.setManufacturer("samsung")
-        val extras = buildNotification().extras
+        assertFalse(
+            buildNotification(LiveActivityAndroidConfig()).extras
+                .containsKey(AndroidNotifications.SAMSUNG_AUTOMATION_EXTRA),
+        )
+    }
+
+    @Test
+    fun samsungGetsTheFlagWhenOptedIn() {
+        ShadowBuild.setManufacturer("samsung")
+        val extras = buildNotification(OPTED_IN).extras
         assertTrue(extras.getBoolean(AndroidNotifications.SAMSUNG_AUTOMATION_EXTRA))
         // Setting a style selects Samsung's private card format and undoes the opt-in.
         assertFalse(extras.containsKey("android.ongoingActivityNoti.style"))
@@ -30,15 +40,15 @@ class SamsungLiveNotificationTest {
     @Test
     fun otherManufacturersGetNoSamsungExtra() {
         ShadowBuild.setManufacturer("Google")
-        assertFalse(buildNotification().extras.containsKey(AndroidNotifications.SAMSUNG_AUTOMATION_EXTRA))
+        assertFalse(buildNotification(OPTED_IN).extras.containsKey(AndroidNotifications.SAMSUNG_AUTOMATION_EXTRA))
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(androidConfig: LiveActivityAndroidConfig): Notification {
         val context: Context = RuntimeEnvironment.getApplication()
         return checkNotNull(
             AndroidNotifications.build(
                 context = context,
-                config = LiveActivityConfig(),
+                config = LiveActivityConfig(androidConfig = androidConfig),
                 content = LiveActivityNotificationContent(
                     title = "Title",
                     text = "Text",
@@ -48,5 +58,9 @@ class SamsungLiveNotificationTest {
                 notificationId = 1,
             ),
         ).notification
+    }
+
+    private companion object {
+        val OPTED_IN = LiveActivityAndroidConfig(showAsGeminiAutomationOnSamsung = true)
     }
 }

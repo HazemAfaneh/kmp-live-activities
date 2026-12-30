@@ -24,6 +24,7 @@ internal data class PersistedActivity(
     val dismissAtMillis: Long? = null,
     val staleAtMillis: Long? = null,
     val timeoutAfterMillis: Long? = null,
+    val showAsGeminiAutomationOnSamsung: Boolean = false,
     val channelName: String? = null,
     val channelDescription: String? = null,
     val chipText: String? = null,

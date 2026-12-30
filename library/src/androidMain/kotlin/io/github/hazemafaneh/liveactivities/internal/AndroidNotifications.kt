@@ -82,7 +82,7 @@ internal object AndroidNotifications {
             .setOnlyAlertOnce(true)
             .setDeleteIntent(buildDeleteIntent(context, activityId, notificationId))
             .requestPromotion()
-        applySamsungLiveNotification(builder)
+        if (config.androidConfig.showAsGeminiAutomationOnSamsung) applySamsungLiveNotification(builder)
 
         // The system enforces this, so it works even if this process is gone by then.
         timeoutAfterMillis?.let(builder::setTimeoutAfter)
@@ -115,12 +115,13 @@ internal object AndroidNotifications {
     }
 
     /**
-     * Asks Samsung's One UI to treat this as a standard Android Live Update.
+     * Asks Samsung's One UI to show this live without the app being on Samsung's list.
      *
      * One UI only shows live notifications from apps on Samsung's own list, unless the user turns
      * on "Live notifications for all apps" in Developer options. SystemUI skips that list for a
-     * promotable notification carrying this extra. The key is undocumented, so Samsung may change
-     * it; other devices ignore it, and without it the notification still posts as a normal one.
+     * promotable notification carrying this extra, which means "Gemini is automating this app".
+     * The same value also turns on Gemini's glow and branding, so the two cannot be separated and
+     * this must stay opt-in. The key is undocumented, so Samsung may change it; other devices ignore it, and without it the notification still posts as a normal one.
      *
      * Do not add `android.ongoingActivityNoti.style`: it selects Samsung's private card format,
      * which bypasses the Live Update path this relies on.

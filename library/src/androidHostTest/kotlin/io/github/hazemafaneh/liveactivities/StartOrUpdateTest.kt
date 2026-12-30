@@ -112,13 +112,18 @@ class StartOrUpdateTest {
     @Test
     fun androidConfigSurvivesProcessDeath() = runBlocking {
         val config = LiveActivityConfig(
-            androidConfig = LiveActivityAndroidConfig(statusChip = StatusChipConfig.CriticalText("8m")),
+            androidConfig = LiveActivityAndroidConfig(
+                statusChip = StatusChipConfig.CriticalText("8m"),
+                showAsGeminiAutomationOnSamsung = true,
+            ),
         )
+        org.robolectric.shadows.ShadowBuild.setManufacturer("samsung")
         val before = show("a", "preparing", config).getOrThrow()
         relaunch()
         LiveActivityManager.update(before.id, OrderState("arriving")).getOrThrow()
         val extras = manager.activeNotifications.single().notification.extras
         assertEquals("8m", extras.getString("android.shortCriticalText"))
+        assertTrue(extras.getBoolean("android.ongoingActivityNoti.automation"))
     }
 
     @Test

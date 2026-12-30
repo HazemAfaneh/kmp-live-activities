@@ -60,20 +60,28 @@ and **Android 16 Live Updates** (status-bar chip + top-of-shade) behind a single
 
 ### Samsung devices
 
-One UI shows live notifications only for apps on Samsung's own list, unless the user turns on
-**Developer options ▸ Live notifications for all apps**. From 0.2.0 the library adds an extra that
-One UI reads to accept a standard Android Live Update from any app, so neither the user nor your
-app has to change a setting.
+One UI shows live notifications only for apps on Samsung's own list. For any other app the activity
+is a normal ongoing notification: it still updates, but has no live card or status chip. For testing,
+turn on **Developer options ▸ Live notifications for all apps**. For your users, the clean way is to
+ask Samsung to add your app to its list.
 
-| One UI | Result |
+There is also an opt-in workaround that shows the live card and chip without Samsung's approval:
+
+```kotlin
+LiveActivityAndroidConfig(showAsGeminiAutomationOnSamsung = true)
+```
+
+> **Warning:** the card then always has Gemini's glow and branding, even if your app does not use
+> Gemini. The option sets an undocumented One UI flag (`android.ongoingActivityNoti.automation`) that
+> means "Gemini is automating this app". This can mislead your users, and Samsung may block it.
+
+| One UI | With the option on |
 |---|---|
-| 9 (Android 17) | Works. Checked on a Galaxy S25 with the developer option off. |
-| 8.5 (Android 16) | Works. Checked on a Galaxy A56 with the developer option off. |
-| 8.0 and earlier | Not expected to work. The activity appears as a normal ongoing notification. |
+| 9 (Android 17) | Live card and chip. Checked on a Galaxy S25 with the developer option off. |
+| 8.5 (Android 16) | Live card and chip. Checked on a Galaxy A56 with the developer option off. |
+| 8.0 and earlier | Not expected to work. The activity stays a normal ongoing notification. |
 
-The extra (`android.ongoingActivityNoti.automation`) is not documented by Samsung and could stop
-working in a future One UI release. If it does, the activity falls back to a normal ongoing
-notification. Your renderer must return a `progressStyle`, as for any Live Update.
+Your renderer must return a `progressStyle`, as for any Live Update.
 
 ---
 

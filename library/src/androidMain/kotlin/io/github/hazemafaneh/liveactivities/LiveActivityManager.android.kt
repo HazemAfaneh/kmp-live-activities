@@ -535,6 +535,7 @@ public actual object LiveActivityManager : LiveActivityController {
                 channelDescription = record.channelDescription,
                 statusChip = record.statusChip(),
                 timeoutAfter = record.timeoutAfterMillis?.milliseconds,
+                showAsGeminiAutomationOnSamsung = record.showAsGeminiAutomationOnSamsung,
             ),
         )
         return TrackedActivity(handle, record.notificationId, stateFlow, statusFlow, config)
@@ -560,6 +561,7 @@ public actual object LiveActivityManager : LiveActivityController {
         dismissAtMillis = dismissAtMillis,
         staleAtMillis = staleAtMillis,
         timeoutAfterMillis = config.androidConfig.timeoutAfter?.inWholeMilliseconds,
+        showAsGeminiAutomationOnSamsung = config.androidConfig.showAsGeminiAutomationOnSamsung,
         channelName = config.androidConfig.channelName,
         channelDescription = config.androidConfig.channelDescription,
         chipText = (config.androidConfig.statusChip as? StatusChipConfig.CriticalText)?.text,
