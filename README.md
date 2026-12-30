@@ -68,7 +68,7 @@ app has to change a setting.
 | One UI | Result |
 |---|---|
 | 9 (Android 17) | Works. Checked on a Galaxy S25 with the developer option off. |
-| 8.5 | Reported to work by other apps using the same extra; not tested here. |
+| 8.5 (Android 16) | Works. Checked on a Galaxy A56 with the developer option off. |
 | 8.0 and earlier | Not expected to work. The activity appears as a normal ongoing notification. |
 
 The extra (`android.ongoingActivityNoti.automation`) is not documented by Samsung and could stop
