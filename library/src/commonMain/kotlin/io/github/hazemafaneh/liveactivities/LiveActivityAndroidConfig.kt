@@ -1,5 +1,7 @@
 package io.github.hazemafaneh.liveactivities
 
+import kotlin.time.Duration
+
 /**
  * Android-specific extension to [LiveActivityConfig].
  *
@@ -9,12 +11,19 @@ package io.github.hazemafaneh.liveactivities
  * The Android channel ID itself is still read from [LiveActivityConfig.androidChannelId];
  * the duplicate [channelId] field here is reserved for a future migration where the flat
  * field will be removed.
+ *
+ * @property timeoutAfter if set, Android removes the notification when no update arrives within
+ *   this duration, even if the app is no longer running. Every update restarts the countdown, and
+ *   [LiveActivityController.end] replaces it. The activity then becomes
+ *   [LiveActivityStatus.Dismissed]. `null`, the default, means no limit. Needs Android 8.0; iOS
+ *   has no equivalent and applies its own limit.
  */
 public data class LiveActivityAndroidConfig(
     public val channelId: String = "live_activities",
     public val channelName: String = "Live Activities",
     public val channelDescription: String? = null,
     public val statusChip: StatusChipConfig? = null,
+    public val timeoutAfter: Duration? = null,
 )
 
 /** Configures the Android 16 status-bar chip that accompanies a promoted Live Update. */

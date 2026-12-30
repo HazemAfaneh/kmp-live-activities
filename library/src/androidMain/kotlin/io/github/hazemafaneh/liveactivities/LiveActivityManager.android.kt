@@ -330,7 +330,8 @@ public actual object LiveActivityManager : LiveActivityController {
     private fun postNotification(
         context: Context,
         entry: TrackedActivity,
-        timeoutAfterMillis: Long? = null,
+        timeoutAfterMillis: Long? = entry.config.androidConfig.timeoutAfter
+            ?.inWholeMilliseconds?.takeIf { it > 0 },
     ) {
         val content = renderContent(entry.handle.attributes, entry.state.value)
         val built = AndroidNotifications.build(
@@ -519,6 +520,7 @@ public actual object LiveActivityManager : LiveActivityController {
                 channelName = record.channelName ?: LiveActivityAndroidConfig().channelName,
                 channelDescription = record.channelDescription,
                 statusChip = record.statusChip(),
+                timeoutAfter = record.timeoutAfterMillis?.milliseconds,
             ),
         )
         return TrackedActivity(handle, record.notificationId, stateFlow, statusFlow, config)
@@ -543,6 +545,7 @@ public actual object LiveActivityManager : LiveActivityController {
         key = handle.key,
         dismissAtMillis = dismissAtMillis,
         staleAtMillis = staleAtMillis,
+        timeoutAfterMillis = config.androidConfig.timeoutAfter?.inWholeMilliseconds,
         channelName = config.androidConfig.channelName,
         channelDescription = config.androidConfig.channelDescription,
         chipText = (config.androidConfig.statusChip as? StatusChipConfig.CriticalText)?.text,

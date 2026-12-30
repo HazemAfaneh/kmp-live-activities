@@ -23,6 +23,7 @@ internal data class PersistedActivity(
     val key: String? = null,
     val dismissAtMillis: Long? = null,
     val staleAtMillis: Long? = null,
+    val timeoutAfterMillis: Long? = null,
     val channelName: String? = null,
     val channelDescription: String? = null,
     val chipText: String? = null,

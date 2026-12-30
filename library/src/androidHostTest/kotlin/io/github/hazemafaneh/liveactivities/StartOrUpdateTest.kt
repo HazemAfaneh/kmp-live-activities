@@ -219,4 +219,30 @@ class StartOrUpdateTest {
         assertIs<LiveActivityException.SerializationFailed>(bad.exceptionOrNull())
         Unit
     }
+
+    private fun timeout() = manager.activeNotifications.single().notification.timeoutAfter
+
+    @Test
+    fun timeoutIsSetOnEveryPostAndSurvivesProcessDeath() = runBlocking {
+        val config = LiveActivityConfig(androidConfig = LiveActivityAndroidConfig(timeoutAfter = 2.hours))
+        val before = show("a", "preparing", config).getOrThrow()
+        assertEquals(2.hours.inWholeMilliseconds, timeout())
+        relaunch()
+        LiveActivityManager.update(before.id, OrderState("arriving")).getOrThrow()
+        assertEquals(2.hours.inWholeMilliseconds, timeout())
+    }
+
+    @Test
+    fun endingReplacesTheTimeout() = runBlocking {
+        val config = LiveActivityConfig(androidConfig = LiveActivityAndroidConfig(timeoutAfter = 2.hours))
+        val activity = show("a", "preparing", config).getOrThrow()
+        activity.end(DismissalPolicy.After(3.hours)).getOrThrow()
+        assertTrue(timeout() > 2.hours.inWholeMilliseconds)
+    }
+
+    @Test
+    fun thereIsNoTimeoutByDefault() = runBlocking {
+        show("a", "preparing").getOrThrow()
+        assertEquals(0, timeout())
+    }
 }

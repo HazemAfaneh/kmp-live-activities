@@ -354,7 +354,8 @@ On iOS, an activity from an earlier launch appears in `LiveActivityManager.activ
 
 The activity stays on screen, on both platforms: that is what a live activity is for. While your app
 is not running it cannot call `update`, so send changes with a [push](#remote-push-updates), and end
-the activity when the task finishes. To clear leftovers when the app next opens, call `endAll()`.
+the activity when the task finishes. To clear leftovers when the app next opens, call `endAll()`. On
+Android, set `timeoutAfter` so a forgotten activity cannot stay forever; iOS applies its own limit.
 
 ---
 
@@ -418,9 +419,14 @@ LiveActivityConfig(
             baseEpochMillis = arrivalEpochMs,
             countDown       = true,
         ),
+        timeoutAfter = 2.hours,                       // remove if no update arrives
     ),
 )
 ```
+
+`staleAfter` and `timeoutAfter` do different things. `staleAfter` only marks the activity as out of
+date. `timeoutAfter` removes the notification, on Android only (8.0+), even if your app is not
+running. Every update restarts it, and calling `end` replaces it. It is off by default.
 
 ---
 
@@ -452,7 +458,7 @@ scope.launch {
 | iOS 18+ | The system ends an activity after **12 hours** of active time. |
 | iOS 16.2 – 17 | The system ends it after **8 hours**, then leaves it on the Lock Screen for up to 4 more hours (12 hours total) before removing it. |
 | iOS (any) | The user can dismiss it from the Lock Screen at any point. |
-| Android | A Live Update stays until you end it or the user dismisses the notification. There is no time limit. |
+| Android | A Live Update stays until you end it or the user dismisses the notification. There is no time limit unless you set `timeoutAfter`. |
 
 In every case the library reports the transition: on iOS it observes
 `Activity.activityStateUpdates` and forwards it, on Android the dismiss receiver does the same.
@@ -480,7 +486,7 @@ about update frequency holds for battery reasons.
 | | iOS | Android |
 |---|---|---|
 | `staleAfter` / `Stale` status | Supported; maps to ActivityKit's `staleDate`. | `status` becomes `Stale` while the app is running. The notification itself does not change. |
-| Maximum active duration | 12 hours (8 on iOS 17 and earlier). | Unlimited. |
+| Maximum active duration | 12 hours (8 on iOS 17 and earlier). | Unlimited, or `timeoutAfter`. |
 | Content state size | 4 KB, enforced by the system. | No hard limit. |
 | Push updates | Per-activity APNs token (see below). | FCM data message via `LiveActivityPushHandler`. |
 

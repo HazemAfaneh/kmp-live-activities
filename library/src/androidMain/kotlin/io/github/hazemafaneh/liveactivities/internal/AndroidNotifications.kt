@@ -84,7 +84,7 @@ internal object AndroidNotifications {
             .requestPromotion()
         applySamsungLiveNotification(builder)
 
-        // Lets the system remove an ended notification even if this process is gone by then.
+        // The system enforces this, so it works even if this process is gone by then.
         timeoutAfterMillis?.let(builder::setTimeoutAfter)
 
         val tapIntent = content.contentIntent ?: buildContentIntent(context, notificationId)
