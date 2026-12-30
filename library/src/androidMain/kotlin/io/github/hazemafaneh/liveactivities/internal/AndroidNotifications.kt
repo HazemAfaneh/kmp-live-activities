@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
@@ -80,6 +81,7 @@ internal object AndroidNotifications {
             .setOnlyAlertOnce(true)
             .setDeleteIntent(buildDeleteIntent(context, activityId, notificationId))
             .requestPromotion()
+        applySamsungLiveNotification(builder)
 
         val tapIntent = content.contentIntent ?: buildContentIntent(context, notificationId)
         tapIntent?.let(builder::setContentIntent)
@@ -106,6 +108,22 @@ internal object AndroidNotifications {
 
         val notification = builder.build()
         return BuiltNotification(notification = notification, promotionRequested = promotable)
+    }
+
+    /**
+     * Asks Samsung's One UI to treat this as a standard Android Live Update.
+     *
+     * One UI only shows live notifications from apps on Samsung's own list, unless the user turns
+     * on "Live notifications for all apps" in Developer options. SystemUI skips that list for a
+     * promotable notification carrying this extra. The key is undocumented, so Samsung may change
+     * it; other devices ignore it, and without it the notification still posts as a normal one.
+     *
+     * Do not add `android.ongoingActivityNoti.style`: it selects Samsung's private card format,
+     * which bypasses the Live Update path this relies on.
+     */
+    private fun applySamsungLiveNotification(builder: NotificationCompat.Builder) {
+        if (!Build.MANUFACTURER.equals("samsung", ignoreCase = true)) return
+        builder.addExtras(Bundle().apply { putBoolean(SAMSUNG_AUTOMATION_EXTRA, true) })
     }
 
     private fun buildProgressStyle(
@@ -232,6 +250,7 @@ internal object AndroidNotifications {
     )
 
     private const val PROGRESS_MAX: Int = 100
+    internal const val SAMSUNG_AUTOMATION_EXTRA: String = "android.ongoingActivityNoti.automation"
 }
 
 /**
