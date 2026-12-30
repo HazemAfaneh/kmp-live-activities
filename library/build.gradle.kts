@@ -34,7 +34,8 @@ kotlin {
         }
 
         compilerOptions {
-            jvmTarget = JvmTarget.JVM_17
+            // Apps on an older target cannot inline functions such as `find` from newer bytecode.
+            jvmTarget = JvmTarget.JVM_11
         }
     }
 

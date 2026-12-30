@@ -2,7 +2,6 @@ package io.github.hazemafaneh.liveactivities
 
 import io.github.hazemafaneh.liveactivities.internal.RestoredActivity
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlin.test.AfterTest
@@ -13,15 +12,6 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
-
-@Serializable
-data class OrderAttributes(val orderId: String) : LiveActivityAttributes
-
-@Serializable
-data class OrderState(val status: String) : LiveActivityContentState
-
-@Serializable
-data class OtherState(val value: Int) : LiveActivityContentState
 
 /** Stands in for ActivityKit: like the real one, it outlives the Kotlin side's memory. */
 private class FakeSystem : LiveActivityBridge {
@@ -51,7 +41,9 @@ private class FakeSystem : LiveActivityBridge {
 
     override fun end(activityId: String, finalContentStateJson: String?, dismissalSeconds: Double) {
         if (dismissalSeconds > 0) {
-            activities[activityId] = activities.getValue(activityId).copy(status = "Ended")
+            activities[activityId] = activities.getValue(activityId).let {
+                it.copy(status = "Ended", contentStateJson = finalContentStateJson ?: it.contentStateJson)
+            }
         } else {
             activities.remove(activityId)
             LiveActivityManager.notifyStatusChanged(activityId, "Dismissed")
@@ -143,5 +135,43 @@ class StartOrUpdateTest {
         val activity = show("preparing").getOrThrow()
         LiveActivityManager.notifyStateChanged(activity.id, """{"status":"pushed"}""")
         assertEquals("pushed", activity.state.value.status)
+    }
+
+    @Test
+    fun findReadsBackAnActivityAfterRelaunch() = runTest {
+        val before = show("arriving").getOrThrow()
+        relaunch()
+        assertEquals(setOf("a"), LiveActivityManager.activeKeys.value)
+        assertEquals(null, LiveActivityManager.find<OrderAttributes, OtherState>("a"))
+        val found = LiveActivityManager.find<OrderAttributes, OrderState>("a")
+        assertEquals(before.id, found?.id)
+        assertEquals("arriving", found?.state?.value?.status)
+    }
+
+    @Test
+    fun activityStartedByPushCanBeFound() = runTest {
+        system.activities["pushed"] = RestoredActivity(
+            activityId = "pushed",
+            key = "b",
+            attributesTypeName = "io.github.hazemafaneh.liveactivities.OrderAttributes",
+            attributesJson = """{"orderId":"2"}""",
+            contentStateJson = """{"status":"preparing"}""",
+            status = "Active",
+        )
+        LiveActivityManager.notifyActivitiesChanged()
+        assertEquals(setOf("b"), LiveActivityManager.activeKeys.value)
+        LiveActivityManager.notifyPushToken("pushed", "token")
+        val found = LiveActivityManager.find<OrderAttributes, OrderState>("b")
+        assertEquals("2", found?.attributes?.orderId)
+        assertEquals("token", found?.pushToken?.value)
+    }
+
+    @Test
+    fun finalStateIsSentWhenEnding() = runTest {
+        val activity = show("arriving").getOrThrow()
+        activity.end(OrderState("delivered"), DismissalPolicy.After(1.minutes)).getOrThrow()
+        assertEquals("""{"status":"delivered"}""", system.activities.values.single().contentStateJson)
+        assertEquals("delivered", activity.state.value.status)
+        assertTrue(LiveActivityManager.activeKeys.value.isEmpty())
     }
 }

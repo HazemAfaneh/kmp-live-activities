@@ -22,6 +22,7 @@ internal data class PersistedActivity(
     // Added in 0.2.0. Defaults keep records written by earlier versions readable.
     val key: String? = null,
     val dismissAtMillis: Long? = null,
+    val staleAtMillis: Long? = null,
     val channelName: String? = null,
     val channelDescription: String? = null,
     val chipText: String? = null,

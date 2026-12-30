@@ -29,7 +29,12 @@ public final class KMPLiveActivityController {
     /// Invoked when the user turns Live Activities on or off for the app.
     public var onActivitiesEnabledChanged: ((Bool) -> Void)?
 
-    private var enablementObserver: Task<Void, Never>?
+    /// Invoked with the app's push-to-start token (iOS 17.2+).
+    public var onPushToStartToken: ((String) -> Void)?
+    /// Invoked when the system starts an activity this process did not request, from a push.
+    public var onActivitiesChanged: (() -> Void)?
+
+    private var systemObservers: [Task<Void, Never>] = []
     private var activities: [String: Activity<KMPLiveActivityAttributes>] = [:]
     private var observers: [String: [Task<Void, Never>]] = [:]
 
@@ -107,7 +112,7 @@ public final class KMPLiveActivityController {
     /// Reconnects to every activity the system still holds, including those started before the app
     /// was relaunched, and returns them as a JSON array for the Kotlin side.
     public func restoreActivities() -> String {
-        observeEnablement()
+        observeSystem()
         let restored = Activity<KMPLiveActivityAttributes>.activities.compactMap { activity -> RestoredActivity? in
             guard activity.activityState != .dismissed else { return nil }
             let activityId = activity.attributes.activityId ?? activity.id
@@ -182,13 +187,30 @@ public final class KMPLiveActivityController {
         tasks.forEach { $0.cancel() }
     }
 
-    private func observeEnablement() {
+    /// Observes app-wide events. Does nothing after the first call.
+    private func observeSystem() {
         lock.withLock {
-            guard enablementObserver == nil else { return }
-            enablementObserver = Task {
+            guard systemObservers.isEmpty else { return }
+            systemObservers.append(Task {
                 for await enabled in ActivityAuthorizationInfo().activityEnablementUpdates {
                     onActivitiesEnabledChanged?(enabled)
                 }
+            })
+            systemObservers.append(Task {
+                for await activity in Activity<KMPLiveActivityAttributes>.activityUpdates {
+                    let activityId = activity.attributes.activityId ?? activity.id
+                    if self.activity(withId: activityId) == nil { onActivitiesChanged?() }
+                }
+            })
+            if #available(iOS 17.2, *) {
+                systemObservers.append(Task {
+                    if let token = Activity<KMPLiveActivityAttributes>.pushToStartToken {
+                        onPushToStartToken?(Self.hex(token))
+                    }
+                    for await token in Activity<KMPLiveActivityAttributes>.pushToStartTokenUpdates {
+                        onPushToStartToken?(Self.hex(token))
+                    }
+                })
             }
         }
     }

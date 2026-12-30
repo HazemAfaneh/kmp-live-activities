@@ -52,4 +52,18 @@ public class LiveActivity<A : LiveActivityAttributes, S : LiveActivityContentSta
     public val pushToken: StateFlow<String?>,
     /** The current lifecycle status of this activity. */
     public val status: StateFlow<LiveActivityStatus>,
-)
+    private val controller: LiveActivityController,
+) {
+
+    /** Replaces the content state. See [LiveActivityController.update]. */
+    public suspend fun update(newState: S): Result<Unit> = controller.update(id, newState)
+
+    /** Ends this activity. See [LiveActivityController.end]. */
+    public suspend fun end(
+        dismissalPolicy: DismissalPolicy = DismissalPolicy.Immediate,
+    ): Result<Unit> = controller.end(id, dismissalPolicy)
+
+    /** Shows [finalState] and ends this activity. See [LiveActivityController.end]. */
+    public suspend fun end(finalState: S, dismissalPolicy: DismissalPolicy): Result<Unit> =
+        controller.end(id, finalState, dismissalPolicy)
+}

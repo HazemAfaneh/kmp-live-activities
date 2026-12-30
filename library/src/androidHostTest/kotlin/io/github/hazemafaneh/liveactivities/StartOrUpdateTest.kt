@@ -6,7 +6,6 @@ import android.content.Context
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.Serializable
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -22,15 +21,6 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-
-@Serializable
-data class OrderAttributes(val orderId: String) : LiveActivityAttributes
-
-@Serializable
-data class OrderState(val status: String) : LiveActivityContentState
-
-@Serializable
-data class OtherState(val value: Int) : LiveActivityContentState
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -175,5 +165,58 @@ class StartOrUpdateTest {
         val result = LiveActivityManager.startOrUpdate("a", order, OtherState(1))
         assertIs<IllegalArgumentException>(result.exceptionOrNull())
         assertEquals(listOf("preparing"), texts())
+    }
+
+    @Test
+    fun findReadsBackAnActivityAfterProcessDeath() = runBlocking {
+        val before = show("a", "arriving").getOrThrow()
+        relaunch()
+        val found = LiveActivityManager.find<OrderAttributes, OrderState>("a")
+        assertEquals(before.id, found?.id)
+        assertEquals("arriving", found?.state?.value?.status)
+        assertEquals(setOf("a"), LiveActivityManager.activeKeys.value)
+        assertEquals(null, LiveActivityManager.find<OrderAttributes, OtherState>("a"))
+        assertEquals(null, LiveActivityManager.find<OrderAttributes, OrderState>("b"))
+    }
+
+    @Test
+    fun finalStateIsShownWhenEnding() = runBlocking {
+        val activity = show("a", "arriving").getOrThrow()
+        activity.end(OrderState("delivered"), DismissalPolicy.After(1.hours)).getOrThrow()
+        assertEquals(listOf("delivered"), texts())
+        assertEquals(LiveActivityStatus.Ended, activity.status.value)
+    }
+
+    @Test
+    fun activityGoesStaleUntilTheNextUpdate() = runBlocking {
+        val activity = show("a", "preparing", LiveActivityConfig(staleAfter = 200.milliseconds)).getOrThrow()
+        withTimeout(5_000) { activity.status.first { it == LiveActivityStatus.Stale } }
+        activity.update(OrderState("arriving")).getOrThrow()
+        assertEquals(LiveActivityStatus.Active, activity.status.value)
+    }
+
+    @Test
+    fun endedActivityDoesNotGoStale() = runBlocking {
+        val activity = show("a", "preparing", LiveActivityConfig(staleAfter = 200.milliseconds)).getOrThrow()
+        activity.end(DismissalPolicy.After(1.hours)).getOrThrow()
+        kotlinx.coroutines.delay(500)
+        assertEquals(LiveActivityStatus.Ended, activity.status.value)
+    }
+
+    @Test
+    fun pushStartsThenUpdatesOneActivity() = runBlocking {
+        suspend fun push(status: String) =
+            LiveActivityPushHandler.handleStartOrUpdate<OrderAttributes, OrderState>(
+                key = "a",
+                attributesJson = """{"orderId":"1"}""",
+                stateJson = """{"status":"$status"}""",
+            )
+        val started = push("preparing").getOrThrow()
+        relaunch()
+        assertEquals(started.id, push("arriving").getOrThrow().id)
+        assertEquals(listOf("arriving"), texts())
+        val bad = LiveActivityPushHandler.handleStartOrUpdate<OrderAttributes, OrderState>("a", "{}", "{}")
+        assertIs<LiveActivityException.SerializationFailed>(bad.exceptionOrNull())
+        Unit
     }
 }

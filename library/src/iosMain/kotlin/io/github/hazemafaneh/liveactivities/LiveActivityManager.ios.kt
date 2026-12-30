@@ -12,11 +12,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.serializer
 import platform.Foundation.NSLock
 import kotlin.concurrent.Volatile
 import kotlin.random.Random
+import kotlin.reflect.KClass
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
@@ -29,7 +32,7 @@ import kotlin.time.ExperimentalTime
  * operation fails fast. Attributes and content states are serialized to JSON and
  * handed to the Swift bridge, which renders the UI in a SwiftUI Widget Extension.
  */
-public actual object LiveActivityManager {
+public actual object LiveActivityManager : LiveActivityController {
 
     /** Guards the maps below: callers and ActivityKit callbacks arrive on different threads. */
     private val lock: NSLock = NSLock()
@@ -40,16 +43,21 @@ public actual object LiveActivityManager {
     private val tracked: MutableMap<String, TrackedActivity> = mutableMapOf()
     private val pendingStarts: MutableMap<String, CompletableDeferred<Result<Unit>>> =
         mutableMapOf()
-    private val pushToStartTokens: MutableMap<String, MutableStateFlow<String?>> = mutableMapOf()
     @Volatile
     private var bridge: LiveActivityBridge? = null
 
     private val _activities: MutableStateFlow<List<LiveActivity<*, *>>> =
         MutableStateFlow(emptyList())
-    public actual val activities: StateFlow<List<LiveActivity<*, *>>> = _activities.asStateFlow()
+    actual override val activities: StateFlow<List<LiveActivity<*, *>>> = _activities.asStateFlow()
+
+    private val _activeKeys: MutableStateFlow<Set<String>> = MutableStateFlow(emptySet())
+    actual override val activeKeys: StateFlow<Set<String>> = _activeKeys.asStateFlow()
+
+    private val _pushToStartToken: MutableStateFlow<String?> = MutableStateFlow(null)
+    actual override val pushToStartToken: StateFlow<String?> = _pushToStartToken.asStateFlow()
 
     private val _areActivitiesEnabled: MutableStateFlow<Boolean> = MutableStateFlow(false)
-    public actual val areActivitiesEnabled: StateFlow<Boolean> =
+    actual override val areActivitiesEnabled: StateFlow<Boolean> =
         _areActivitiesEnabled.asStateFlow()
 
     /**
@@ -62,13 +70,7 @@ public actual object LiveActivityManager {
         syncWithSystem(bridge)
     }
 
-    /** Observable push-to-start token for the attributes type named [attributesTypeName]. */
-    public fun pushToStartToken(attributesTypeName: String): StateFlow<String?> =
-        locked {
-            pushToStartTokens.getOrPut(attributesTypeName) { MutableStateFlow(null) }
-        }.asStateFlow()
-
-    public actual suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> start(
+    actual override suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> start(
         attributes: A,
         initialState: S,
         config: LiveActivityConfig,
@@ -79,7 +81,7 @@ public actual object LiveActivityManager {
      * key, because that is when its Kotlin types become known.
      */
     @Suppress("UNCHECKED_CAST")
-    public actual suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> startOrUpdate(
+    actual override suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> startOrUpdate(
         key: String,
         attributes: A,
         state: S,
@@ -90,10 +92,13 @@ public actual object LiveActivityManager {
 
         val entry = locked { tracked.values.firstOrNull { it.handle.key == key && it.isRunning } }
             ?: locked { restored.values.firstOrNull { it.key == key && it.isRunning } }?.let {
-                if (it.attributesTypeName != typeNameOf(attributes)) {
+                if (it.attributesTypeName != typeNameOf(attributes::class)) {
                     return@withLock Result.failure(keyTypeMismatch(key))
                 }
-                adopt(it, attributes, state, config)
+                // An app update may have changed the attributes; use the caller's copy then.
+                val original = decode(PayloadCodec.serializerOf(attributes), it.attributesJson)
+                    as? LiveActivityAttributes ?: attributes
+                adopt(it, original, state, config)
             }
             ?: return@withLock startInternal(key, attributes, state, config)
 
@@ -104,6 +109,35 @@ public actual object LiveActivityManager {
         }
         entry.config = config
         update(entry.handle.id, state).map { entry.handle as LiveActivity<A, S> }
+    }
+
+    @OptIn(InternalSerializationApi::class)
+    @Suppress("UNCHECKED_CAST")
+    actual override suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> find(
+        key: String,
+        attributesType: KClass<A>,
+        stateType: KClass<S>,
+    ): LiveActivity<A, S>? = startOrUpdateMutex.withLock {
+        val activeBridge = bridge ?: return@withLock null
+        syncWithSystem(activeBridge)
+
+        val entry = locked { tracked.values.firstOrNull { it.handle.key == key && it.isRunning } }
+            ?: locked { restored.values.firstOrNull { it.key == key && it.isRunning } }?.let {
+                if (it.attributesTypeName != typeNameOf(attributesType)) return@withLock null
+                val attributes = decode(attributesType.serializer() as KSerializer<Any>, it.attributesJson)
+                val state = decode(stateType.serializer() as KSerializer<Any>, it.contentStateJson)
+                adopt(
+                    record = it,
+                    attributes = attributes as? LiveActivityAttributes ?: return@withLock null,
+                    state = state as? LiveActivityContentState ?: return@withLock null,
+                    config = LiveActivityConfig(),
+                )
+            }
+            ?: return@withLock null
+
+        entry.takeIf {
+            it.handle.attributes::class == attributesType && it.state.value::class == stateType
+        }?.let { it.handle as LiveActivity<A, S> }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -123,15 +157,7 @@ public actual object LiveActivityManager {
                 LiveActivityException.SerializationFailed("Failed to serialize attributes.", it),
             )
         }
-        val stateJson = runCatching { PayloadCodec.encode(initialState) }.getOrElse {
-            return Result.failure(
-                LiveActivityException.SerializationFailed("Failed to serialize content state.", it),
-            )
-        }
-        val payloadSize = PayloadCodec.byteSize(stateJson)
-        if (payloadSize > MAX_PAYLOAD_BYTES) {
-            return Result.failure(LiveActivityException.PayloadTooLarge(payloadSize, MAX_PAYLOAD_BYTES))
-        }
+        val stateJson = encodeState(initialState).getOrElse { return Result.failure(it) }
 
         val id = "la_" + randomId()
         val stateFlow = MutableStateFlow(initialState)
@@ -144,6 +170,7 @@ public actual object LiveActivityManager {
             state = stateFlow.asStateFlow(),
             pushToken = pushTokenFlow.asStateFlow(),
             status = statusFlow.asStateFlow(),
+            controller = this,
         )
         val entry = TrackedActivity(
             handle = handle,
@@ -163,7 +190,7 @@ public actual object LiveActivityManager {
         activeBridge.start(
             activityId = id,
             key = key,
-            attributesTypeName = typeNameOf(attributes),
+            attributesTypeName = typeNameOf(attributes::class),
             attributesJson = attributesJson,
             contentStateJson = stateJson,
             staleAfterSeconds = config.staleAfter?.inWholeSeconds?.toDouble() ?: 0.0,
@@ -180,7 +207,7 @@ public actual object LiveActivityManager {
         return outcome.map { handle }
     }
 
-    public actual suspend fun <S : LiveActivityContentState> update(
+    actual override suspend fun <S : LiveActivityContentState> update(
         activityId: String,
         newState: S,
     ): Result<Unit> {
@@ -190,15 +217,7 @@ public actual object LiveActivityManager {
         if (isRunning != true) {
             return Result.failure(LiveActivityException.ActivityNotFound(activityId))
         }
-        val stateJson = runCatching { PayloadCodec.encode(newState) }.getOrElse {
-            return Result.failure(
-                LiveActivityException.SerializationFailed("Failed to serialize content state.", it),
-            )
-        }
-        val payloadSize = PayloadCodec.byteSize(stateJson)
-        if (payloadSize > MAX_PAYLOAD_BYTES) {
-            return Result.failure(LiveActivityException.PayloadTooLarge(payloadSize, MAX_PAYLOAD_BYTES))
-        }
+        val stateJson = encodeState(newState).getOrElse { return Result.failure(it) }
         if (entry != null) {
             entry.state.value = newState
             entry.status.value = LiveActivityStatus.Active
@@ -211,24 +230,43 @@ public actual object LiveActivityManager {
         return Result.success(Unit)
     }
 
-    public actual suspend fun end(
+    actual override suspend fun end(
         activityId: String,
         dismissalPolicy: DismissalPolicy,
+    ): Result<Unit> = endInternal(activityId, finalState = null, dismissalPolicy)
+
+    actual override suspend fun <S : LiveActivityContentState> end(
+        activityId: String,
+        finalState: S,
+        dismissalPolicy: DismissalPolicy,
+    ): Result<Unit> = endInternal(activityId, finalState, dismissalPolicy)
+
+    private fun endInternal(
+        activityId: String,
+        finalState: LiveActivityContentState?,
+        dismissalPolicy: DismissalPolicy,
     ): Result<Unit> {
+        val stateJson = finalState?.let { state ->
+            encodeState(state).getOrElse { return Result.failure(it) }
+        }
         val activeBridge = bridge ?: return Result.failure(notRegistered())
         val isKnown = locked {
-            tracked[activityId]?.let { it.status.value = LiveActivityStatus.Ended }
+            tracked[activityId]?.let {
+                if (finalState != null) it.state.value = finalState
+                it.status.value = LiveActivityStatus.Ended
+            }
             restored[activityId]?.let {
                 restored[activityId] = it.copy(status = LiveActivityStatus.Ended.name)
             }
             activityId in tracked || activityId in restored
         }
         if (!isKnown) return Result.failure(LiveActivityException.ActivityNotFound(activityId))
-        activeBridge.end(activityId, finalContentStateJson = null, dismissalSeconds(dismissalPolicy))
+        publishActivities()
+        activeBridge.end(activityId, finalContentStateJson = stateJson, dismissalSeconds(dismissalPolicy))
         return Result.success(Unit)
     }
 
-    public actual suspend fun endAll(dismissalPolicy: DismissalPolicy): Result<Unit> {
+    actual override suspend fun endAll(dismissalPolicy: DismissalPolicy): Result<Unit> {
         val activeBridge = bridge ?: return Result.failure(notRegistered())
         syncWithSystem(activeBridge)
         locked { tracked.keys + restored.keys }.forEach { end(it, dismissalPolicy) }
@@ -255,11 +293,14 @@ public actual object LiveActivityManager {
         }
     }
 
-    /** Reports a new push-to-start token for the named attributes type. */
-    public fun notifyPushToStartToken(attributesTypeName: String, token: String?) {
-        locked {
-            pushToStartTokens.getOrPut(attributesTypeName) { MutableStateFlow(null) }
-        }.value = token
+    /** Reports the app's push-to-start token (iOS 17.2+). */
+    public fun notifyPushToStartToken(token: String?) {
+        _pushToStartToken.value = token
+    }
+
+    /** Reports that the system started an activity this process did not request, from a push. */
+    public fun notifyActivitiesChanged() {
+        bridge?.let(::syncWithSystem)
     }
 
     /** Reports a lifecycle change for a running activity (an [LiveActivityStatus] name). */
@@ -311,9 +352,27 @@ public actual object LiveActivityManager {
         else -> IllegalStateException("ActivityKit could not start the activity: ${kind ?: "unknown"}")
     }
 
+    private fun encodeState(state: LiveActivityContentState): Result<String> {
+        val json = runCatching { PayloadCodec.encode(state) }.getOrElse {
+            return Result.failure(
+                LiveActivityException.SerializationFailed("Failed to serialize content state.", it),
+            )
+        }
+        val size = PayloadCodec.byteSize(json)
+        if (size > MAX_PAYLOAD_BYTES) {
+            return Result.failure(LiveActivityException.PayloadTooLarge(size, MAX_PAYLOAD_BYTES))
+        }
+        return Result.success(json)
+    }
+
     private fun publishActivities() {
         locked {
-            _activities.value = tracked.filterKeys { it !in pendingStarts }.values.map { it.handle }
+            val started = tracked.filterKeys { it !in pendingStarts }.values
+            _activities.value = started.map { it.handle }
+            _activeKeys.value = (
+                started.filter { it.isRunning }.map { it.handle.key } +
+                    restored.values.filter { it.isRunning }.map { it.key }
+                ).filterNotNull().toSet()
         }
     }
 
@@ -323,9 +382,15 @@ public actual object LiveActivityManager {
             PayloadCodec.json.decodeFromString(RESTORED_SERIALIZER, bridge.restoreActivities())
         }.getOrNull() ?: return
         locked {
+            val known = restored.toMap()
             restored.clear()
-            reported.filter { it.activityId !in tracked }.forEach { restored[it.activityId] = it }
+            reported.filter { it.activityId !in tracked }.forEach {
+                // A token already delivered must not be lost if this report was read before it.
+                val token = it.pushToken ?: known[it.activityId]?.pushToken
+                restored[it.activityId] = it.copy(pushToken = token)
+            }
         }
+        publishActivities()
     }
 
     /** Turns a [record] from an earlier launch into a typed, tracked activity. */
@@ -335,9 +400,6 @@ public actual object LiveActivityManager {
         state: LiveActivityContentState,
         config: LiveActivityConfig,
     ): TrackedActivity {
-        // An app update may have changed the attributes; the caller's copy is then the best one.
-        val original = decode(PayloadCodec.serializerOf(attributes), record.attributesJson)
-            as? LiveActivityAttributes ?: attributes
         val stateFlow = MutableStateFlow(state)
         val statusFlow = MutableStateFlow(LiveActivityStatus.valueOf(record.status))
         val pushTokenFlow = MutableStateFlow(record.pushToken)
@@ -345,10 +407,11 @@ public actual object LiveActivityManager {
             handle = LiveActivity(
                 id = record.activityId,
                 key = record.key,
-                attributes = original,
+                attributes = attributes,
                 state = stateFlow.asStateFlow(),
                 pushToken = pushTokenFlow.asStateFlow(),
                 status = statusFlow.asStateFlow(),
+                controller = this,
             ),
             state = stateFlow,
             status = statusFlow,
@@ -368,8 +431,8 @@ public actual object LiveActivityManager {
     private fun decode(serializer: KSerializer<Any>, payload: String): Any? =
         runCatching { PayloadCodec.json.decodeFromString(serializer, payload) }.getOrNull()
 
-    private fun typeNameOf(attributes: LiveActivityAttributes): String =
-        attributes::class.qualifiedName ?: attributes::class.simpleName ?: "LiveActivityAttributes"
+    private fun typeNameOf(type: KClass<*>): String =
+        type.qualifiedName ?: type.simpleName ?: "LiveActivityAttributes"
 
     private inline fun <T> locked(block: () -> T): T {
         lock.lock()

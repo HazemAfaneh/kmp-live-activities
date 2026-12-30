@@ -7,6 +7,7 @@ import kotlinx.serialization.InternalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
+import kotlin.reflect.KClass
 
 /**
  * Serializes user-supplied `@Serializable` attributes and content states to and from JSON.
@@ -33,6 +34,9 @@ internal object ActivityCodec {
 
     fun decodeState(className: String, payload: String): LiveActivityContentState =
         decode(className, payload) as LiveActivityContentState
+
+    fun <T : Any> decode(type: KClass<T>, payload: String): T =
+        json.decodeFromString(type.serializer(), payload)
 
     private fun decode(className: String, payload: String): Any {
         val serializer = Class.forName(className).kotlin.serializer()
