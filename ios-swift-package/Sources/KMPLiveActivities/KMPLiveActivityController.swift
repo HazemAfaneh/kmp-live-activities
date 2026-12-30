@@ -6,7 +6,7 @@ import Foundation
 /// This type is pure Swift and has no dependency on the Kotlin framework, so it lives in the
 /// shipped Swift package. A small adapter in the consuming app target conforms it to the Kotlin
 /// `LiveActivityBridge` protocol and forwards the callback closures to `LiveActivityManager`.
-/// See the project's `ios-setup.md` for that adapter.
+/// See "iOS bridge adapter" in the README for that adapter.
 @available(iOS 16.2, *)
 public final class KMPLiveActivityController {
 

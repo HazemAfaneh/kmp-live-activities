@@ -1,16 +1,22 @@
 package io.github.hazemafaneh.liveactivities
 
 /**
- * Base type for every failure surfaced by [LiveActivityManager].
+ * Base type for the platform and payload failures surfaced by [LiveActivityManager].
  *
  * These are never thrown across the public API — they are returned inside [Result.failure].
+ * Setup mistakes (a missing `init` or `register` call) and unexpected platform errors are
+ * returned the same way but as other exception types, so keep an `else` branch when matching.
  */
 public sealed class LiveActivityException(
     message: String,
     cause: Throwable? = null,
 ) : Exception(message, cause) {
 
-    /** Live Activities are unavailable on this OS version (Android < 16 or iOS < 16.2). */
+    /**
+     * iOS reported that Live Activities are unsupported on this device.
+     *
+     * Never returned on Android: versions below 16 post a standard ongoing notification.
+     */
     public class NotSupportedOnPlatform(
         message: String = "Live Activities are not supported on this platform version.",
     ) : LiveActivityException(message)

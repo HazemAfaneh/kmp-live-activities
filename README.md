@@ -41,7 +41,7 @@ and **Android 16 Live Updates** (status-bar chip + top-of-shade) behind a single
 - **One shared API** — `start`, `update`, `end` from your KMP shared module; the library handles each platform.
 - **Your UI, fully** — Android notification content is controlled by a renderer you provide; iOS Live Activity UI is written in SwiftUI in your Widget Extension.
 - **Push-ready** — APNs push tokens on iOS; a vendor-neutral `LiveActivityPushHandler` for FCM on Android.
-- **Typed & safe** — Generic over your own `LiveActivityAttributes` and `LiveActivityContentState`. All failures surface as sealed `Result` values, never thrown.
+- **Typed & safe** — Generic over your own `LiveActivityAttributes` and `LiveActivityContentState`. Failures are returned as `Result` values, never thrown.
 
 ---
 
@@ -58,6 +58,23 @@ and **Android 16 Live Updates** (status-bar chip + top-of-shade) behind a single
 > **Note:** On Android versions below 16 the library still posts a standard ongoing notification;
 > status-bar promotion simply won't occur.
 
+### Samsung devices
+
+One UI shows live notifications only for apps on Samsung's own list, unless the user turns on
+**Developer options ▸ Live notifications for all apps**. From 0.1.2 the library adds an extra that
+One UI reads to accept a standard Android Live Update from any app, so neither the user nor your
+app has to change a setting.
+
+| One UI | Result |
+|---|---|
+| 9 (Android 17) | Works. Checked on a Galaxy S25 with the developer option off. |
+| 8.5 | Reported to work by other apps using the same extra; not tested here. |
+| 8.0 and earlier | Not expected to work. The activity appears as a normal ongoing notification. |
+
+The extra (`android.ongoingActivityNoti.automation`) is not documented by Samsung and could stop
+working in a future One UI release. If it does, the activity falls back to a normal ongoing
+notification. Your renderer must return a `progressStyle`, as for any Live Update.
+
 ---
 
 ## Installation
@@ -72,14 +89,14 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             // `api`, not `implementation` — see the note below.
-            api("io.github.hazemafaneh.liveactivities:live-activities:0.1.1")
+            api("io.github.hazemafaneh.liveactivities:live-activities:0.1.2")
         }
     }
 
     // Export so the Kotlin types are visible in the iOS framework
     targets.withType<KotlinNativeTarget>().configureEach {
         binaries.withType<Framework>().configureEach {
-            export("io.github.hazemafaneh.liveactivities:live-activities:0.1.1")
+            export("io.github.hazemafaneh.liveactivities:live-activities:0.1.2")
         }
     }
 }
@@ -112,7 +129,7 @@ In Xcode, **File ▸ Add Package Dependencies…**:
 https://github.com/HazemAfaneh/kmp-live-activities
 ```
 
-Rule *Up to Next Major* from `0.1.1` · Product: `KMPLiveActivities`
+Rule *Up to Next Major* from `0.1.2` · Product: `KMPLiveActivities`
 
 Add the product to **both** targets:
 
@@ -320,8 +337,8 @@ LiveActivityManager.end(
 
 ### `LiveActivityManager`
 
-The single entry point. Every operation returns a `Result`; failures are reported as
-`LiveActivityException` inside `Result.failure` and are never thrown.
+The single entry point. Every operation returns a `Result`; failures are returned inside
+`Result.failure`, usually as a `LiveActivityException`, and are never thrown.
 
 | Member | Description |
 |---|---|
@@ -532,12 +549,35 @@ activity.pushToken.filterNotNull().first().let { token ->
 }
 ```
 
+Your server's `content-state` must match the library's Swift type, which has a single `payload`
+field holding your Kotlin content state as a JSON **string**. Sending the state's fields directly
+does not decode, and the update is not shown:
+
+```json
+{
+  "aps": {
+    "timestamp": 1767052800,
+    "event": "update",
+    "content-state": {
+      "payload": "{\"status\":\"on_the_way\",\"etaMinutes\":8,\"progressPercent\":65}"
+    }
+  }
+}
+```
+
+`timestamp` is the current Unix time in seconds. Send with the headers `apns-push-type: liveactivity`
+and `apns-topic: <your bundle id>.push-type.liveactivity`.
+
+> A push updates what is on screen, but does not yet update `activity.state` in Kotlin.
+
 ---
 
 ## Error handling
 
-All operations return `Result<T>`. Failures are sealed subclasses of `LiveActivityException`
-and are never thrown across the public API:
+All operations return `Result<T>` and never throw across the public API. Platform and payload
+failures are sealed subclasses of `LiveActivityException`. Setup mistakes (a missing `init` or
+`register` call) and unexpected platform errors arrive as other types, such as
+`IllegalStateException`, so keep the `else` branch:
 
 ```kotlin
 LiveActivityManager.start(attributes, state)
@@ -558,7 +598,7 @@ LiveActivityManager.start(attributes, state)
 | Exception | Cause |
 |---|---|
 | `NotAuthorized` | User disabled Live Activities (iOS) or `POST_NOTIFICATIONS` not granted (Android 13+). |
-| `NotSupportedOnPlatform` | Runtime OS below iOS 16.2 or Android 16. |
+| `NotSupportedOnPlatform` | iOS reports Live Activities as unsupported on the device. Never returned on Android, which falls back to a standard ongoing notification below Android 16. |
 | `BudgetExceeded` | iOS rejected: too many Live Activities already running. |
 | `PayloadTooLarge` | Serialized state exceeds 4 KB (iOS limit). Slim down your content state. |
 | `ActivityNotFound` | No running activity matches the id. |
