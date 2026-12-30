@@ -16,7 +16,7 @@ import androidx.annotation.ColorInt
  *     DeliveryState::class,
  *     DefaultProgressRenderer(
  *         title = { "Order from Pizza Hut" },
- *         text = { "ETA ${'$'}{it.etaMinutes} min" },
+ *         text = { "ETA ${it.etaMinutes} min" },
  *         progressStyle = { state -> ProgressStyleData(progress = state.percentComplete) },
  *     ),
  * )

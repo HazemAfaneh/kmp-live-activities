@@ -67,7 +67,7 @@ internal object AndroidNotifications {
         val title = resolveTitle(context, content.title) ?: run {
             Log.e(
                 TAG,
-                "Live Activity ${'$'}activityId has no title and the application label is blank — " +
+                "Live Activity $activityId has no title and the application label is blank — " +
                     "refusing to post.",
             )
             return null
@@ -98,7 +98,7 @@ internal object AndroidNotifications {
         } else {
             Log.w(
                 TAG,
-                "Live Activity ${'$'}activityId has no progressStyle — Android 16 will NOT promote " +
+                "Live Activity $activityId has no progressStyle — Android 16 will NOT promote " +
                     "this notification. Falling back to a standard ongoing notification.",
             )
             promotable = false
@@ -181,7 +181,7 @@ internal object AndroidNotifications {
     ): PendingIntent? {
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: run {
-                Log.w(TAG, "No launcher activity found for ${'$'}{context.packageName}; tap will be a no-op.")
+                Log.w(TAG, "No launcher activity found for ${context.packageName}; tap will be a no-op.")
                 return null
             }
         launch.apply {
@@ -245,8 +245,8 @@ internal fun logPostResult(activityId: String, promotionRequested: Boolean) {
     val sdkSupportsPromotion = Build.VERSION.SDK_INT >= PROMOTION_SDK_INT
     Log.d(
         "LiveActivities",
-        "Posted Live Activity ${'$'}activityId — promotionRequested=${'$'}promotionRequested, " +
-            "sdkSupportsPromotion=${'$'}sdkSupportsPromotion (SDK ${'$'}{Build.VERSION.SDK_INT})",
+        "Posted Live Activity $activityId — promotionRequested=$promotionRequested, " +
+            "sdkSupportsPromotion=$sdkSupportsPromotion (SDK ${Build.VERSION.SDK_INT})",
     )
 }
 
