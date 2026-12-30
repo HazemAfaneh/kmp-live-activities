@@ -19,4 +19,13 @@ internal data class PersistedActivity(
     val smallIconResName: String,
     val pushType: String,
     val staleAfterMillis: Long? = null,
+    // Added in 0.2.0. Defaults keep records written by earlier versions readable.
+    val key: String? = null,
+    val dismissAtMillis: Long? = null,
+    val channelName: String? = null,
+    val channelDescription: String? = null,
+    val chipText: String? = null,
+    val chipChronometerBaseMillis: Long? = null,
+    val chipChronometerCountDown: Boolean = false,
+    val chipChronometerShowWhen: Boolean = true,
 )

@@ -63,6 +63,7 @@ internal object AndroidNotifications {
         content: LiveActivityNotificationContent,
         activityId: String,
         notificationId: Int,
+        timeoutAfterMillis: Long? = null,
     ): BuiltNotification? {
         val iconRes = resolveSmallIcon(context, config.androidSmallIconResName)
         val title = resolveTitle(context, content.title) ?: run {
@@ -82,6 +83,9 @@ internal object AndroidNotifications {
             .setDeleteIntent(buildDeleteIntent(context, activityId, notificationId))
             .requestPromotion()
         applySamsungLiveNotification(builder)
+
+        // Lets the system remove an ended notification even if this process is gone by then.
+        timeoutAfterMillis?.let(builder::setTimeoutAfter)
 
         val tapIntent = content.contentIntent ?: buildContentIntent(context, notificationId)
         tapIntent?.let(builder::setContentIntent)

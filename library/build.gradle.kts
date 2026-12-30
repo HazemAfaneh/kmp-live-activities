@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "io.github.hazemafaneh.liveactivities"
-version = "0.1.2"
+version = "0.2.0"
 
 kotlin {
     explicitApi()
@@ -22,6 +22,11 @@ kotlin {
         namespace = "io.github.hazemafaneh.liveactivities"
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
+
+        optimization {
+            consumerKeepRules.publish = true
+            consumerKeepRules.file("consumer-rules.pro")
+        }
 
         withHostTestBuilder {}.configure {}
         withDeviceTestBuilder {

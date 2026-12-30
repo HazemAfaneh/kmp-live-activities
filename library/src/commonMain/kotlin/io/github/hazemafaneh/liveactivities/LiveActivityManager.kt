@@ -35,7 +35,34 @@ public expect object LiveActivityManager {
     ): Result<LiveActivity<A, S>>
 
     /**
+     * Updates the running activity that has this [key], or starts one if there is none.
+     *
+     * Prefer this to [start] when an activity stands for something with its own identity, such as
+     * an order. It finds activities started before the app was last closed or killed, so calling
+     * it on every launch keeps one activity on screen instead of adding another.
+     *
+     * An activity that has ended does not count as running; its key can be used again.
+     *
+     * @param key identifies what the activity is about, for example an order id. Use a different
+     *   key for each activity you want on screen at the same time.
+     * @param attributes used only when starting. A running activity keeps its original attributes.
+     * @param state the content state to display.
+     * @param config applied in both cases, except [LiveActivityConfig.pushType], which is fixed
+     *   when the activity starts.
+     * @return the [LiveActivity] handle on success. Fails if the running activity was started with
+     *   different attribute or state types.
+     */
+    public suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> startOrUpdate(
+        key: String,
+        attributes: A,
+        state: S,
+        config: LiveActivityConfig = LiveActivityConfig(),
+    ): Result<LiveActivity<A, S>>
+
+    /**
      * Replaces the content state of a running activity.
+     *
+     * Fails with [LiveActivityException.ActivityNotFound] once the activity has ended.
      *
      * @param activityId the [LiveActivity.id] of the activity to update.
      * @param newState the new content state to display.

@@ -61,7 +61,7 @@ and **Android 16 Live Updates** (status-bar chip + top-of-shade) behind a single
 ### Samsung devices
 
 One UI shows live notifications only for apps on Samsung's own list, unless the user turns on
-**Developer options ▸ Live notifications for all apps**. From 0.1.2 the library adds an extra that
+**Developer options ▸ Live notifications for all apps**. From 0.2.0 the library adds an extra that
 One UI reads to accept a standard Android Live Update from any app, so neither the user nor your
 app has to change a setting.
 
@@ -89,14 +89,14 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             // `api`, not `implementation` — see the note below.
-            api("io.github.hazemafaneh.liveactivities:live-activities:0.1.2")
+            api("io.github.hazemafaneh.liveactivities:live-activities:0.2.0")
         }
     }
 
     // Export so the Kotlin types are visible in the iOS framework
     targets.withType<KotlinNativeTarget>().configureEach {
         binaries.withType<Framework>().configureEach {
-            export("io.github.hazemafaneh.liveactivities:live-activities:0.1.2")
+            export("io.github.hazemafaneh.liveactivities:live-activities:0.2.0")
         }
     }
 }
@@ -129,7 +129,7 @@ In Xcode, **File ▸ Add Package Dependencies…**:
 https://github.com/HazemAfaneh/kmp-live-activities
 ```
 
-Rule *Up to Next Major* from `0.1.2` · Product: `KMPLiveActivities`
+Rule *Up to Next Major* from `0.2.0` · Product: `KMPLiveActivities`
 
 Add the product to **both** targets:
 
@@ -307,14 +307,15 @@ struct MyAppLiveActivity: Widget {
 ### 5. Start, update, and end
 
 ```kotlin
-// Start
-val activity = LiveActivityManager.start(
+// Start, or update the one already showing for this order
+val activity = LiveActivityManager.startOrUpdate(
+    key = "ORD-5519",
     attributes = OrderAttributes(
         orderId     = "ORD-5519",
         vendorName  = "Green Bowl",
         itemSummary = "Falafel wrap × 2",
     ),
-    initialState = OrderState(status = "preparing", etaMinutes = 20, progressPercent = 10),
+    state = OrderState(status = "preparing", etaMinutes = 20, progressPercent = 10),
     config = LiveActivityConfig(androidSmallIconResName = "ic_notification"),
 ).getOrElse { /* handle LiveActivityException */ return }
 
@@ -331,6 +332,19 @@ LiveActivityManager.end(
 )
 ```
 
+#### `start` or `startOrUpdate`?
+
+`start` always creates a new activity. If your app calls it each time it opens, the user ends up
+with several for the same order. `startOrUpdate` takes a `key` you choose, such as the order id:
+
+- An activity with that key is running: it is updated in place, even if it was started before the
+  app was closed or killed.
+- Otherwise, including when the earlier one has ended: a new one starts.
+
+A running activity keeps the attributes it was started with. On iOS, an activity from an earlier
+launch appears in `LiveActivityManager.activities` once you call `startOrUpdate` with its key,
+because that call tells the library which Kotlin types to use. `endAll` reaches it either way.
+
 ---
 
 ## API reference
@@ -344,7 +358,8 @@ The single entry point. Every operation returns a `Result`; failures are returne
 |---|---|
 | `activities: StateFlow<List<LiveActivity<*, *>>>` | All tracked activities, including ended ones. |
 | `areActivitiesEnabled: StateFlow<Boolean>` | Whether the user permits Live Activities. |
-| `start(attributes, initialState, config)` | Creates a new Live Activity. |
+| `startOrUpdate(key, attributes, state, config)` | Updates the running activity with that key, or starts one. |
+| `start(attributes, initialState, config)` | Always creates a new Live Activity. |
 | `update(activityId, newState)` | Replaces the content state of a running activity. |
 | `end(activityId, dismissalPolicy)` | Ends a single activity. |
 | `endAll(dismissalPolicy)` | Ends all running activities. |
@@ -356,6 +371,7 @@ A handle to a running activity. Stays usable until `status` reaches `Dismissed`.
 | Property | Type | Description |
 |---|---|---|
 | `id` | `String` | Stable identifier — pass to `update` / `end`. |
+| `key` | `String?` | The key given to `startOrUpdate`; `null` for `start`. |
 | `attributes` | `A` | The static attributes set at start time. |
 | `state` | `StateFlow<S>` | The latest content state; emits on every update. |
 | `pushToken` | `StateFlow<String?>` | APNs push token (iOS only, when `PushType.Token` is used). Arrives asynchronously. |
@@ -498,8 +514,8 @@ instance, so the Lock Screen and Dynamic Island presentations refresh in place.
 Consequences worth designing for:
 
 - **Push cannot start an activity.** `handleStateUpdate` looks the activity up by id; an unknown
-  id fails with `LiveActivityException.ActivityNotFound` and nothing is posted. Only `start()`
-  creates one.
+  id fails with `LiveActivityException.ActivityNotFound` and nothing is posted. Only `start()` and
+  `startOrUpdate()` create one.
 - **A dismissed activity stops accepting updates.** When the user swipes the notification away,
   the library flips it to `Dismissed` and drops it from tracking, so later pushes for that id
   return `ActivityNotFound`. It is deliberately not re-posted — reviving it is your call.
@@ -568,7 +584,7 @@ does not decode, and the update is not shown:
 `timestamp` is the current Unix time in seconds. Send with the headers `apns-push-type: liveactivity`
 and `apns-topic: <your bundle id>.push-type.liveactivity`.
 
-> A push updates what is on screen, but does not yet update `activity.state` in Kotlin.
+While the app is running, a push also updates `activity.state` in Kotlin.
 
 ---
 
@@ -608,6 +624,9 @@ LiveActivityManager.start(attributes, state)
 
 ## iOS bridge adapter
 
+> **Upgrading from 0.1.x:** the adapter has changed, so replace yours with the version below. It
+> will not compile until you do. Update the Swift package and the Gradle dependency together.
+
 Create a Swift adapter in your **main app target** that wires `KMPLiveActivityController`
 to the Kotlin `LiveActivityBridge` protocol:
 
@@ -630,14 +649,20 @@ final class LiveActivityKitBridge: LiveActivityBridge {
         c.onStatusChanged = { id, s in
             LiveActivityManager.shared.notifyStatusChanged(activityId: id, status: s)
         }
+        c.onStateChanged = { id, json in
+            LiveActivityManager.shared.notifyStateChanged(activityId: id, contentStateJson: json)
+        }
+        c.onActivitiesEnabledChanged = { enabled in
+            LiveActivityManager.shared.notifyActivitiesEnabledChanged(enabled: enabled)
+        }
     }
 
     func areActivitiesEnabled() -> Bool { KMPLiveActivityController.shared.areActivitiesEnabled }
 
-    func start(activityId: String, attributesTypeName: String, attributesJson: String,
+    func start(activityId: String, key: String?, attributesTypeName: String, attributesJson: String,
                contentStateJson: String, staleAfterSeconds: Double, requestPushToken: Bool) {
         KMPLiveActivityController.shared.start(
-            activityId: activityId, attributesTypeName: attributesTypeName,
+            activityId: activityId, key: key, attributesTypeName: attributesTypeName,
             attributesJson: attributesJson, contentStateJson: contentStateJson,
             staleAfterSeconds: staleAfterSeconds, requestPushToken: requestPushToken)
     }
@@ -653,6 +678,8 @@ final class LiveActivityKitBridge: LiveActivityBridge {
             activityId: activityId, finalContentStateJson: finalContentStateJson,
             dismissalSeconds: dismissalSeconds)
     }
+
+    func restoreActivities() -> String { KMPLiveActivityController.shared.restoreActivities() }
 }
 ```
 

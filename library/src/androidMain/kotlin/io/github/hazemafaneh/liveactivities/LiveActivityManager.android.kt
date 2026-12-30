@@ -2,13 +2,17 @@
 
 package io.github.hazemafaneh.liveactivities
 
+import android.app.NotificationManager
 import android.content.Context
+import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationManagerCompat
 import io.github.hazemafaneh.liveactivities.internal.ActivityCodec
 import io.github.hazemafaneh.liveactivities.internal.ActivityStore
 import io.github.hazemafaneh.liveactivities.internal.AndroidNotifications
 import io.github.hazemafaneh.liveactivities.internal.PersistedActivity
+import io.github.hazemafaneh.liveactivities.internal.keyTypeMismatch
 import io.github.hazemafaneh.liveactivities.internal.logPostResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +22,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -43,7 +49,11 @@ public actual object LiveActivityManager {
     private val attributedRenderers: MutableMap<KClass<*>, AttributedLiveActivityRenderer<*, *>> =
         ConcurrentHashMap()
     private val tracked: MutableMap<String, TrackedActivity> = ConcurrentHashMap()
-    private val restoreSignal: CompletableDeferred<Unit> = CompletableDeferred()
+    private val startOrUpdateMutex: Mutex = Mutex()
+    private val persistMutex: Mutex = Mutex()
+
+    @Volatile
+    private var restoreSignal: CompletableDeferred<Unit> = CompletableDeferred()
 
     @Volatile
     private var appContext: Context? = null
@@ -65,11 +75,15 @@ public actual object LiveActivityManager {
      * Call this once from `Application.onCreate()`. Android-only — there is no iOS equivalent.
      */
     public fun init(context: Context) {
+        if (appContext != null) {
+            refreshAuthorization()
+            return
+        }
         val app = context.applicationContext
         appContext = app
         store = ActivityStore(app)
         refreshAuthorization()
-        scope.launch { restore() }
+        scope.launch { restore(app) }
     }
 
     /**
@@ -120,13 +134,49 @@ public actual object LiveActivityManager {
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
     public actual suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> start(
+        attributes: A,
+        initialState: S,
+        config: LiveActivityConfig,
+    ): Result<LiveActivity<A, S>> = startInternal(key = null, attributes, initialState, config)
+
+    @Suppress("UNCHECKED_CAST")
+    public actual suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> startOrUpdate(
+        key: String,
+        attributes: A,
+        state: S,
+        config: LiveActivityConfig,
+    ): Result<LiveActivity<A, S>> = startOrUpdateMutex.withLock {
+        val context = appContext ?: return@withLock Result.failure(notInitialized())
+        restoreSignal.await()
+        val entry = tracked.values.firstOrNull { it.handle.key == key && it.isRunning }
+            ?: return@withLock startInternal(key, attributes, state, config)
+
+        refreshAuthorization()
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return@withLock Result.failure(LiveActivityException.NotAuthorized())
+        }
+        if (entry.handle.attributes::class != attributes::class ||
+            entry.state.value::class != state::class
+        ) {
+            return@withLock Result.failure(keyTypeMismatch(key))
+        }
+        entry.config = config
+        catching { AndroidNotifications.ensureChannel(context, config) }
+            .mapCatching { update(entry.handle.id, state).getOrThrow() }
+            .map { entry.handle as LiveActivity<A, S> }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun <A : LiveActivityAttributes, S : LiveActivityContentState> startInternal(
+        key: String?,
         attributes: A,
         initialState: S,
         config: LiveActivityConfig,
     ): Result<LiveActivity<A, S>> {
         val context = appContext ?: return Result.failure(notInitialized())
+        // Restoring decides which notification ids are taken, so it has to finish first.
+        restoreSignal.await()
         refreshAuthorization()
         if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
             return Result.failure(LiveActivityException.NotAuthorized())
@@ -135,12 +185,12 @@ public actual object LiveActivityManager {
         val id = "la_" + UUID.randomUUID()
         val stateFlow = MutableStateFlow(initialState)
         val statusFlow = MutableStateFlow(LiveActivityStatus.Active)
-        val pushTokenFlow = MutableStateFlow<String?>(null)
         val handle = LiveActivity(
             id = id,
+            key = key,
             attributes = attributes,
             state = stateFlow.asStateFlow(),
-            pushToken = pushTokenFlow.asStateFlow(),
+            pushToken = MutableStateFlow<String?>(null).asStateFlow(),
             status = statusFlow.asStateFlow(),
         )
         val entry = TrackedActivity(
@@ -151,15 +201,13 @@ public actual object LiveActivityManager {
             config = config,
         )
 
-        return try {
+        return catching {
             AndroidNotifications.ensureChannel(context, config)
             postNotification(context, entry)
             tracked[id] = entry
             publishActivities()
             persistSnapshot()
-            Result.success(handle)
-        } catch (t: Throwable) {
-            Result.failure(t)
+            handle
         }
     }
 
@@ -168,18 +216,10 @@ public actual object LiveActivityManager {
         newState: S,
     ): Result<Unit> {
         val context = appContext ?: return Result.failure(notInitialized())
-        val entry = tracked[activityId]
+        restoreSignal.await()
+        val entry = tracked[activityId]?.takeIf { it.isRunning }
             ?: return Result.failure(LiveActivityException.ActivityNotFound(activityId))
-        return try {
-            entry.state.value = newState
-            entry.status.value = LiveActivityStatus.Active
-            postNotification(context, entry)
-            publishActivities()
-            persistSnapshot()
-            Result.success(Unit)
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
+        return catching { applyState(context, entry, newState) }
     }
 
     public actual suspend fun end(
@@ -187,23 +227,17 @@ public actual object LiveActivityManager {
         dismissalPolicy: DismissalPolicy,
     ): Result<Unit> {
         val context = appContext ?: return Result.failure(notInitialized())
+        restoreSignal.await()
         val entry = tracked[activityId]
             ?: return Result.failure(LiveActivityException.ActivityNotFound(activityId))
-        return try {
-            applyDismissal(context, entry, dismissalPolicy)
-            Result.success(Unit)
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
+        return catching { applyDismissal(context, entry, dismissalPolicy) }
     }
 
     public actual suspend fun endAll(dismissalPolicy: DismissalPolicy): Result<Unit> {
         val context = appContext ?: return Result.failure(notInitialized())
-        return try {
+        restoreSignal.await()
+        return catching {
             tracked.values.toList().forEach { applyDismissal(context, it, dismissalPolicy) }
-            Result.success(Unit)
-        } catch (t: Throwable) {
-            Result.failure(t)
         }
     }
 
@@ -211,30 +245,43 @@ public actual object LiveActivityManager {
     internal suspend fun applyRemoteUpdate(activityId: String, stateJson: String): Result<Unit> {
         val context = appContext ?: return Result.failure(notInitialized())
         restoreSignal.await()
-        val entry = tracked[activityId]
+        val entry = tracked[activityId]?.takeIf { it.isRunning }
             ?: return Result.failure(LiveActivityException.ActivityNotFound(activityId))
-        return try {
-            val className = entry.state.value::class.java.name
-            entry.state.value = ActivityCodec.decodeState(className, stateJson)
-            entry.status.value = LiveActivityStatus.Active
-            postNotification(context, entry)
-            publishActivities()
-            persistSnapshot()
-            Result.success(Unit)
-        } catch (t: Throwable) {
-            Result.failure(LiveActivityException.SerializationFailed("Failed to apply remote update.", t))
+        val newState = catching {
+            ActivityCodec.decodeState(entry.state.value::class.java.name, stateJson)
+        }.getOrElse {
+            return Result.failure(
+                LiveActivityException.SerializationFailed("Failed to decode remote update.", it),
+            )
         }
+        return catching { applyState(context, entry, newState) }
     }
 
-    private fun postNotification(context: Context, entry: TrackedActivity) {
-        val state = entry.state.value
-        val content = renderContent(entry.handle.attributes, state)
+    private suspend fun applyState(
+        context: Context,
+        entry: TrackedActivity,
+        newState: LiveActivityContentState,
+    ) {
+        entry.state.value = newState
+        entry.status.value = LiveActivityStatus.Active
+        postNotification(context, entry)
+        publishActivities()
+        persistSnapshot()
+    }
+
+    private fun postNotification(
+        context: Context,
+        entry: TrackedActivity,
+        timeoutAfterMillis: Long? = null,
+    ) {
+        val content = renderContent(entry.handle.attributes, entry.state.value)
         val built = AndroidNotifications.build(
             context = context,
             config = entry.config,
             content = content,
             activityId = entry.handle.id,
             notificationId = entry.notificationId,
+            timeoutAfterMillis = timeoutAfterMillis,
         ) ?: return
         NotificationManagerCompat.from(context).notify(entry.notificationId, built.notification)
         logPostResult(entry.handle.id, built.promotionRequested)
@@ -245,43 +292,63 @@ public actual object LiveActivityManager {
      *
      * Flips the activity to [LiveActivityStatus.Dismissed], emits on [activities], and removes
      * it from the tracking map. Deliberately does not re-post — that decision is the consumer's.
+     * [onDone] runs once the change is saved.
      */
-    internal fun handleSystemDismissal(activityId: String) {
-        val entry = tracked.remove(activityId) ?: return
-        entry.status.value = LiveActivityStatus.Dismissed
-        publishActivities()
-        persistSnapshot()
-    }
-
-    private fun applyDismissal(context: Context, entry: TrackedActivity, policy: DismissalPolicy) {
-        when (policy) {
-            DismissalPolicy.Immediate -> dismiss(context, entry)
-            is DismissalPolicy.After -> {
-                entry.status.value = LiveActivityStatus.Ended
-                publishActivities()
-                persistSnapshot()
-                scope.launch {
-                    delay(policy.duration)
-                    dismiss(context, entry)
-                }
-            }
-            is DismissalPolicy.At -> {
-                entry.status.value = LiveActivityStatus.Ended
-                publishActivities()
-                persistSnapshot()
-                val remaining = policy.instant - Clock.System.now()
-                scope.launch {
-                    if (remaining.isPositive()) delay(remaining)
-                    dismiss(context, entry)
-                }
+    internal fun handleSystemDismissal(activityId: String, onDone: () -> Unit = {}) {
+        if (appContext == null) {
+            onDone()
+            return
+        }
+        scope.launch {
+            try {
+                // The swipe may be what started this process, so the activity can still be loading.
+                restoreSignal.await()
+                tracked[activityId]?.let { forget(it) }
+            } finally {
+                onDone()
             }
         }
     }
 
-    private fun dismiss(context: Context, entry: TrackedActivity) {
+    private suspend fun applyDismissal(
+        context: Context,
+        entry: TrackedActivity,
+        policy: DismissalPolicy,
+    ) {
+        val now = Clock.System.now().toEpochMilliseconds()
+        val dismissAt = when (policy) {
+            DismissalPolicy.Immediate -> now
+            is DismissalPolicy.After -> now + policy.duration.inWholeMilliseconds
+            is DismissalPolicy.At -> policy.instant.toEpochMilliseconds()
+        }
+        if (dismissAt <= now) {
+            dismiss(context, entry)
+            return
+        }
+        entry.status.value = LiveActivityStatus.Ended
+        entry.dismissAtMillis = dismissAt
+        postNotification(context, entry, timeoutAfterMillis = dismissAt - now)
+        publishActivities()
+        persistSnapshot()
+        scheduleDismissal(context, entry, dismissAt)
+    }
+
+    private fun scheduleDismissal(context: Context, entry: TrackedActivity, dismissAt: Long) {
+        scope.launch {
+            delay(dismissAt - Clock.System.now().toEpochMilliseconds())
+            // A later end() call may have replaced this deadline.
+            if (entry.dismissAtMillis == dismissAt) dismiss(context, entry)
+        }
+    }
+
+    private suspend fun dismiss(context: Context, entry: TrackedActivity) {
         NotificationManagerCompat.from(context).cancel(entry.notificationId)
-        entry.status.value = LiveActivityStatus.Dismissed
+        forget(entry)
+    }
+
+    private suspend fun forget(entry: TrackedActivity) {
         tracked.remove(entry.handle.id)
+        entry.status.value = LiveActivityStatus.Dismissed
         publishActivities()
         persistSnapshot()
     }
@@ -310,34 +377,60 @@ public actual object LiveActivityManager {
         _activities.value = tracked.values.map { it.handle }
     }
 
-    private fun persistSnapshot() {
+    /** Saves the current activities. The lock keeps an older snapshot from landing last. */
+    private suspend fun persistSnapshot() {
         val activeStore = store ?: return
-        scope.launch {
-            runCatching { activeStore.save(tracked.values.map { it.toPersisted() }) }
+        persistMutex.withLock {
+            // One activity with a non-serializable type must not stop the others being saved.
+            val records = tracked.values.mapNotNull { catching { it.toPersisted() }.getOrNull() }
+            catching { activeStore.save(records) }
         }
     }
 
-    private suspend fun restore() {
+    private suspend fun restore(context: Context) {
         try {
             val records = store?.load().orEmpty()
-            var maxNotificationId = 0
+            val onScreen = notificationIdsOnScreen(context)
+            val now = Clock.System.now().toEpochMilliseconds()
             for (record in records) {
-                runCatching { rebuild(record) }.getOrNull()?.let { entry ->
-                    tracked[record.id] = entry
-                    if (record.notificationId > maxNotificationId) {
-                        maxNotificationId = record.notificationId
-                    }
+                notificationIds.updateAndGet { maxOf(it, record.notificationId + 1) }
+                // A reboot or force-stop clears notifications without telling the app.
+                if (onScreen != null && record.notificationId !in onScreen) continue
+                val dismissAt = record.dismissAtMillis
+                val finished = record.status == LiveActivityStatus.Ended.name &&
+                    (dismissAt == null || dismissAt <= now)
+                if (finished) {
+                    NotificationManagerCompat.from(context).cancel(record.notificationId)
+                    continue
                 }
-            }
-            if (maxNotificationId >= notificationIds.get()) {
-                notificationIds.set(maxNotificationId + 1)
+                val entry = catching { rebuild(record) }.getOrNull() ?: continue
+                tracked[record.id] = entry
+                if (dismissAt != null) scheduleDismissal(context, entry, dismissAt)
             }
             publishActivities()
+            if (tracked.size != records.size) persistSnapshot()
         } catch (_: Throwable) {
             // Best-effort restore: a corrupt cache must not break the manager.
         } finally {
             restoreSignal.complete(Unit)
         }
+    }
+
+    /** Ids of this app's visible notifications, or `null` if the system would not say. */
+    private fun notificationIdsOnScreen(context: Context): Set<Int>? = runCatching {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.activeNotifications.map { it.id }.toSet()
+    }.getOrNull()
+
+    /** Forgets everything held in memory, as if the process had been killed. */
+    @VisibleForTesting
+    internal fun simulateProcessDeath() {
+        tracked.clear()
+        notificationIds.set(STARTING_NOTIFICATION_ID)
+        restoreSignal = CompletableDeferred()
+        appContext = null
+        store = null
+        publishActivities()
     }
 
     private fun rebuild(record: PersistedActivity): TrackedActivity {
@@ -348,6 +441,7 @@ public actual object LiveActivityManager {
         val pushTokenFlow = MutableStateFlow<String?>(null)
         val handle = LiveActivity(
             id = record.id,
+            key = record.key,
             attributes = attributes,
             state = stateFlow.asStateFlow(),
             pushToken = pushTokenFlow.asStateFlow(),
@@ -358,8 +452,15 @@ public actual object LiveActivityManager {
             staleAfter = record.staleAfterMillis?.milliseconds,
             androidChannelId = record.channelId,
             androidSmallIconResName = record.smallIconResName,
+            androidConfig = LiveActivityAndroidConfig(
+                channelId = record.channelId,
+                channelName = record.channelName ?: LiveActivityAndroidConfig().channelName,
+                channelDescription = record.channelDescription,
+                statusChip = record.statusChip(),
+            ),
         )
         return TrackedActivity(handle, record.notificationId, stateFlow, statusFlow, config)
+            .apply { dismissAtMillis = record.dismissAtMillis }
     }
 
     private fun TrackedActivity.toPersisted(): PersistedActivity = PersistedActivity(
@@ -374,7 +475,37 @@ public actual object LiveActivityManager {
         smallIconResName = config.androidSmallIconResName,
         pushType = if (config.pushType is PushType.Token) PUSH_TYPE_TOKEN else PUSH_TYPE_NONE,
         staleAfterMillis = config.staleAfter?.inWholeMilliseconds,
+        key = handle.key,
+        dismissAtMillis = dismissAtMillis,
+        channelName = config.androidConfig.channelName,
+        channelDescription = config.androidConfig.channelDescription,
+        chipText = (config.androidConfig.statusChip as? StatusChipConfig.CriticalText)?.text,
+        chipChronometerBaseMillis = chronometer?.baseEpochMillis,
+        chipChronometerCountDown = chronometer?.countDown ?: false,
+        chipChronometerShowWhen = chronometer?.showWhen ?: true,
     )
+
+    private val TrackedActivity.chronometer: StatusChipConfig.Chronometer?
+        get() = config.androidConfig.statusChip as? StatusChipConfig.Chronometer
+
+    private fun PersistedActivity.statusChip(): StatusChipConfig? = when {
+        chipText != null -> StatusChipConfig.CriticalText(chipText)
+        chipChronometerBaseMillis != null -> StatusChipConfig.Chronometer(
+            baseEpochMillis = chipChronometerBaseMillis,
+            countDown = chipChronometerCountDown,
+            showWhen = chipChronometerShowWhen,
+        )
+        else -> null
+    }
+
+    /** Like [runCatching], but lets coroutine cancellation through. */
+    private inline fun <T> catching(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
 
     private fun notInitialized(): Throwable = IllegalStateException(
         "LiveActivityManager.init(context) must be called from Application.onCreate().",
@@ -385,8 +516,16 @@ public actual object LiveActivityManager {
         val notificationId: Int,
         val state: MutableStateFlow<LiveActivityContentState>,
         val status: MutableStateFlow<LiveActivityStatus>,
-        val config: LiveActivityConfig,
-    )
+        @Volatile var config: LiveActivityConfig,
+    ) {
+        /** When an ended activity leaves the screen, in epoch milliseconds. */
+        @Volatile
+        var dismissAtMillis: Long? = null
+
+        val isRunning: Boolean
+            get() = status.value == LiveActivityStatus.Active ||
+                status.value == LiveActivityStatus.Stale
+    }
 
     private val FALLBACK_RENDERER: LiveActivityRenderer<LiveActivityContentState> =
         LiveActivityRenderer { state ->

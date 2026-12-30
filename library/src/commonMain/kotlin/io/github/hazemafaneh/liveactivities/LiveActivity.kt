@@ -32,6 +32,12 @@ public class LiveActivity<A : LiveActivityAttributes, S : LiveActivityContentSta
      * and [LiveActivityManager.end].
      */
     public val id: String,
+    /**
+     * The app-chosen key this activity was started with through
+     * [LiveActivityManager.startOrUpdate], or `null` if it was created by
+     * [LiveActivityManager.start].
+     */
+    public val key: String?,
     /** The immutable attributes this activity was started with. */
     public val attributes: A,
     /** The latest content state. Emits a new value on every successful update. */
