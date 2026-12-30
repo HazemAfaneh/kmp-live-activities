@@ -7,7 +7,8 @@ import kotlin.time.Duration
  *
  * @property pushType whether to request a remote push token. Defaults to [PushType.None].
  * @property staleAfter if set, the activity is automatically marked [LiveActivityStatus.Stale]
- *   when no update arrives within this duration. `null` disables staleness tracking.
+ *   when no update arrives within this duration. `null` disables staleness tracking. On Android the
+ *   status changes only while the app is running.
  * @property androidChannelId the notification channel id used for the Android Live Update.
  *   Ignored on iOS.
  * @property androidSmallIconResName the resource name of the small status-bar icon used for the

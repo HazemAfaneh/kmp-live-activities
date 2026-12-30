@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
@@ -62,12 +63,13 @@ internal object AndroidNotifications {
         content: LiveActivityNotificationContent,
         activityId: String,
         notificationId: Int,
+        timeoutAfterMillis: Long? = null,
     ): BuiltNotification? {
         val iconRes = resolveSmallIcon(context, config.androidSmallIconResName)
         val title = resolveTitle(context, content.title) ?: run {
             Log.e(
                 TAG,
-                "Live Activity ${'$'}activityId has no title and the application label is blank — " +
+                "Live Activity $activityId has no title and the application label is blank — " +
                     "refusing to post.",
             )
             return null
@@ -80,6 +82,10 @@ internal object AndroidNotifications {
             .setOnlyAlertOnce(true)
             .setDeleteIntent(buildDeleteIntent(context, activityId, notificationId))
             .requestPromotion()
+        if (config.androidConfig.showAsGeminiAutomationOnSamsung) applySamsungLiveNotification(builder)
+
+        // The system enforces this, so it works even if this process is gone by then.
+        timeoutAfterMillis?.let(builder::setTimeoutAfter)
 
         val tapIntent = content.contentIntent ?: buildContentIntent(context, notificationId)
         tapIntent?.let(builder::setContentIntent)
@@ -98,7 +104,7 @@ internal object AndroidNotifications {
         } else {
             Log.w(
                 TAG,
-                "Live Activity ${'$'}activityId has no progressStyle — Android 16 will NOT promote " +
+                "Live Activity $activityId has no progressStyle — Android 16 will NOT promote " +
                     "this notification. Falling back to a standard ongoing notification.",
             )
             promotable = false
@@ -106,6 +112,23 @@ internal object AndroidNotifications {
 
         val notification = builder.build()
         return BuiltNotification(notification = notification, promotionRequested = promotable)
+    }
+
+    /**
+     * Asks Samsung's One UI to show this live without the app being on Samsung's list.
+     *
+     * One UI only shows live notifications from apps on Samsung's own list, unless the user turns
+     * on "Live notifications for all apps" in Developer options. SystemUI skips that list for a
+     * promotable notification carrying this extra, which means "Gemini is automating this app".
+     * The same value also turns on Gemini's glow and branding, so the two cannot be separated and
+     * this must stay opt-in. The key is undocumented, so Samsung may change it; other devices ignore it, and without it the notification still posts as a normal one.
+     *
+     * Do not add `android.ongoingActivityNoti.style`: it selects Samsung's private card format,
+     * which bypasses the Live Update path this relies on.
+     */
+    private fun applySamsungLiveNotification(builder: NotificationCompat.Builder) {
+        if (!Build.MANUFACTURER.equals("samsung", ignoreCase = true)) return
+        builder.addExtras(Bundle().apply { putBoolean(SAMSUNG_AUTOMATION_EXTRA, true) })
     }
 
     private fun buildProgressStyle(
@@ -181,7 +204,7 @@ internal object AndroidNotifications {
     ): PendingIntent? {
         val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: run {
-                Log.w(TAG, "No launcher activity found for ${'$'}{context.packageName}; tap will be a no-op.")
+                Log.w(TAG, "No launcher activity found for ${context.packageName}; tap will be a no-op.")
                 return null
             }
         launch.apply {
@@ -232,6 +255,7 @@ internal object AndroidNotifications {
     )
 
     private const val PROGRESS_MAX: Int = 100
+    internal const val SAMSUNG_AUTOMATION_EXTRA: String = "android.ongoingActivityNoti.automation"
 }
 
 /**
@@ -245,8 +269,8 @@ internal fun logPostResult(activityId: String, promotionRequested: Boolean) {
     val sdkSupportsPromotion = Build.VERSION.SDK_INT >= PROMOTION_SDK_INT
     Log.d(
         "LiveActivities",
-        "Posted Live Activity ${'$'}activityId — promotionRequested=${'$'}promotionRequested, " +
-            "sdkSupportsPromotion=${'$'}sdkSupportsPromotion (SDK ${'$'}{Build.VERSION.SDK_INT})",
+        "Posted Live Activity $activityId — promotionRequested=$promotionRequested, " +
+            "sdkSupportsPromotion=$sdkSupportsPromotion (SDK ${Build.VERSION.SDK_INT})",
     )
 }
 

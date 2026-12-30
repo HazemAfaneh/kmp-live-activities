@@ -20,6 +20,8 @@ public interface LiveActivityBridge {
      * Requests a new Live Activity.
      *
      * @param activityId the library-assigned id; echo it back via `notifyStartResult`.
+     * @param key the app-chosen key, or `null`. Stored with the activity so it can be found again
+     *   after the app is relaunched.
      * @param attributesTypeName the fully-qualified name of the attributes type.
      * @param attributesJson the JSON-encoded attributes.
      * @param contentStateJson the JSON-encoded initial content state.
@@ -28,6 +30,7 @@ public interface LiveActivityBridge {
      */
     public fun start(
         activityId: String,
+        key: String?,
         attributesTypeName: String,
         attributesJson: String,
         contentStateJson: String,
@@ -44,4 +47,11 @@ public interface LiveActivityBridge {
      * @param dismissalSeconds `0.0` for immediate dismissal, otherwise seconds from now.
      */
     public fun end(activityId: String, finalContentStateJson: String?, dismissalSeconds: Double)
+
+    /**
+     * Reconnects to every activity the system still holds, including those started before the app
+     * was relaunched, and describes them as the JSON produced by
+     * `KMPLiveActivityController.restoreActivities()`.
+     */
+    public fun restoreActivities(): String
 }

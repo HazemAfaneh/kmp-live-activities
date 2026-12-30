@@ -24,7 +24,12 @@ public class LiveActivityForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startInForeground()
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    /** Android 14+ ends the app with an ANR if a `shortService` outlives this callback. */
+    override fun onTimeout(startId: Int) {
+        stopSelf()
     }
 
     private fun startInForeground() {

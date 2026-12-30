@@ -23,7 +23,8 @@ public class LiveActivityDismissReceiver : BroadcastReceiver() {
             Log.w(TAG, "Dismiss broadcast missing activity id; ignoring.")
             return
         }
-        LiveActivityManager.handleSystemDismissal(activityId)
+        val pending = goAsync()
+        LiveActivityManager.handleSystemDismissal(activityId) { pending?.finish() }
     }
 
     public companion object {

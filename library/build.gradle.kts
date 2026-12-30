@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "io.github.hazemafaneh.liveactivities"
-version = "0.1.1"
+version = "0.2.0"
 
 kotlin {
     explicitApi()
@@ -23,13 +23,19 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
+        optimization {
+            consumerKeepRules.publish = true
+            consumerKeepRules.file("consumer-rules.pro")
+        }
+
         withHostTestBuilder {}.configure {}
         withDeviceTestBuilder {
             sourceSetTreeName = "test"
         }
 
         compilerOptions {
-            jvmTarget = JvmTarget.JVM_17
+            // Apps on an older target cannot inline functions such as `find` from newer bytecode.
+            jvmTarget = JvmTarget.JVM_11
         }
     }
 

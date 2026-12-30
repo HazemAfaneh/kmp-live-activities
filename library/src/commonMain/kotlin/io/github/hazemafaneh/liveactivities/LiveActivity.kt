@@ -32,6 +32,12 @@ public class LiveActivity<A : LiveActivityAttributes, S : LiveActivityContentSta
      * and [LiveActivityManager.end].
      */
     public val id: String,
+    /**
+     * The app-chosen key this activity was started with through
+     * [LiveActivityManager.startOrUpdate], or `null` if it was created by
+     * [LiveActivityManager.start].
+     */
+    public val key: String?,
     /** The immutable attributes this activity was started with. */
     public val attributes: A,
     /** The latest content state. Emits a new value on every successful update. */
@@ -46,4 +52,18 @@ public class LiveActivity<A : LiveActivityAttributes, S : LiveActivityContentSta
     public val pushToken: StateFlow<String?>,
     /** The current lifecycle status of this activity. */
     public val status: StateFlow<LiveActivityStatus>,
-)
+    private val controller: LiveActivityController,
+) {
+
+    /** Replaces the content state. See [LiveActivityController.update]. */
+    public suspend fun update(newState: S): Result<Unit> = controller.update(id, newState)
+
+    /** Ends this activity. See [LiveActivityController.end]. */
+    public suspend fun end(
+        dismissalPolicy: DismissalPolicy = DismissalPolicy.Immediate,
+    ): Result<Unit> = controller.end(id, dismissalPolicy)
+
+    /** Shows [finalState] and ends this activity. See [LiveActivityController.end]. */
+    public suspend fun end(finalState: S, dismissalPolicy: DismissalPolicy): Result<Unit> =
+        controller.end(id, finalState, dismissalPolicy)
+}
